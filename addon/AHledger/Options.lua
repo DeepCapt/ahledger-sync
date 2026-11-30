@@ -53,6 +53,7 @@ local OPTIONS = {
   { key = "undercutCheck", short = "Auction house: say when your auctions are undercut", label = "Auction house: say when your auctions are undercut", tip = "When your auctions list loads, each listing is set against the lowest price for that item in your latest scan. One line names the undercut ones, once per visit; the Ledger tab lists them, and a right-click there cancels one." },
   { key = "sightings", short = "Contribute players seen (PvP ladder)", label = "Contribute the players you see, for the PvP ladder", tip = "Notes the name, faction, class and level of every player the client shows you (your target, mouseovers, nameplates, your group, battleground scoreboards, your guild roster, /who). AHledger sync sends the names, and ahledger.com reads each one's kills and rank from Blizzard's own character profiles for the PvP ladder. Names and what anyone nearby can see, nothing about you. Needs Contribute scans on." },
   { key = "pvpPoints", short = "Contribute your Rank Points (PvP)", label = "Contribute your own Rank Points, for your PvP progress on ahledger.com", tip = "Notes your character's Rank Points, rank and Honor at login, when they change, and when a battleground starts and ends (and whether your side won). AHledger sync sends them, and your character's public page on ahledger.com shows how far the next rank is; across many players the site works out what a win or a loss is worth. Your own numbers only. Turning it off deletes what was noted. Needs Contribute scans on." },
+  { key = "talents", short = "Contribute your talents (build library)", label = "Contribute your own talents, for the build library on ahledger.com", tip = "Notes the talents your character has taken, at login and when you spend or reset a point. AHledger sync sends them, and ahledger.com lists the builds players run and how many run each. Talents, class and level only: no character name is kept or sent, and nothing about anyone else. /ahl talents shows what was read. Turning it off deletes what the addon noted and stops the sending; what was already sent goes when you revoke your upload key on ahledger.com. Needs Contribute scans on; WoW Forever only." },
   { key = "tooltipPvp", short = "Tooltip: PvP rank and kills on players", label = "Tooltip: show a player's PvP rank and kills", tip = "Mouse over a player and the tooltip shows their honor rank and honorable kills from the PvP ladder, which AHledger sync downloads for your region. Players the ladder has not read yet show nothing." },
   { key = "inventorySync", short = "Send bags and bank to my account", label = "Send bags and bank to my account (net worth on ahledger.com)", tip = "AHledger counts each character's gold, bags and bank (the bank while it is open) for the Bags tab. With this on, AHledger sync also sends those counts to your account, and ahledger.com/networth values them every day. Item ids and counts, gold and character names only; only you can see the page. Off: nothing is sent, and the Bags tab still shows your bank and alts. Needs sync paired with your account." },
   { key = "listsPanel", short = "Auction house: shopping list panel", label = "Auction house: show your shopping lists beside the house", tip = "What is left to buy on your lists from ahledger.com/lists, with the lowest price in your latest scan. Click an item to search for it. Purchases are ticked off as you take their mail. /ahl list opens the Lists tab." },
@@ -190,6 +191,7 @@ function NS.OnSettingChanged(key)
   if key == "questRewards" and NS.RefreshQuestRewards then NS.RefreshQuestRewards() end
   if key == "bagDots" and NS.RefreshBagDots then NS.RefreshBagDots() end
   if NS.PvpSettingChanged then NS.PvpSettingChanged(key) end
+  if NS.TalentsSettingChanged then NS.TalentsSettingChanged(key) end
   if key ~= "minimapAngle" and key ~= "barX" and key ~= "barY" and NS.RefreshWindow and not batch then NS.RefreshWindow() end
 end
 
@@ -345,6 +347,11 @@ function NS.OnLogin()
     else
       NS.Print("0.13.0: mouse over a player to see their PvP rank and kills from the ladder (AHledger sync downloads it for your region), and with Contribute on, your own Rank Points go to your character page on ahledger.com to show how far the next rank is. Both are switches in /ahl options; turning Rank Points off deletes what was noted.")
     end
+  end
+  -- Once, after updating to 0.16.0: your own talents go to the build library.
+  if not db.intro0160 and NS.IsForeverClient and NS.IsForeverClient() then
+    db.intro0160 = true
+    NS.Print("0.16.0: with Contribute on, the talents your own characters have taken go to the build library on ahledger.com, which lists the builds players run. Talents, class and level only, no character name. A switch in /ahl options; turning it off deletes what was noted.")
   end
   -- Once, in the two weeks after launch (Site.lua; off with siteLinks).
   local launch = NS.LaunchNudge and NS.LaunchNudge(db, time and time() or nil)

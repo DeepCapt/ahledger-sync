@@ -1,12 +1,15 @@
 --[[
   Bags and bank on every character (0.15.0).
 
-  Each character's gold, bag contents and bank contents are kept in AHledgerDB.inventory, keyed
-  "Name-Realm", so the Bags tab can show the bank and every alt, and AHledger sync can send them
-  to the player's account for the net worth page on ahledger.com (option inventorySync):
+  Each character's gold, bag contents and bank contents are kept in AHledgerDB.inventory, so the
+  Bags tab can show the bank and every alt, and AHledger sync can send them to the player's
+  account for the net worth page on ahledger.com (option inventorySync). A record is keyed by
+  the character's GUID since 0.15.2; before that by "Name-Realm" with the first name alone,
+  which made one record of two Forever characters sharing a first name:
 
-    AHledgerDB.inventory["Name-Realm"] = {
-      n = name, r = realm, f = "horde" | "alliance", m = market key,
+    AHledgerDB.inventory["Player-6928-00A1AEB0"] = {
+      id = GUID, n = name as shown ("Sneedling Herba"), u = first name, s = server number,
+      r = realm, f = "horde" | "alliance", m = market key,
       g = copper on hand, t = when the bags were counted, bt = when the bank was counted (0: never),
       b = bags, k = bank: "id:count:bound,id:count:bound", one entry per item id, sorted by id
     }
@@ -139,13 +142,44 @@ local function readSide(side)
   return NS.HoldingString(slots), total
 end
 
+-- The character's GUID as plain text ("Player-6928-00A1AEB0"), or nil.
+local function playerGuid()
+  local guid = UnitGUID and UnitGUID("player") or nil
+  if NS.ObserveClear then guid = NS.ObserveClear(guid) end
+  if type(guid) == "string" and guid:match("^Player%-%d+%-%x+$") then return guid end
+  return nil
+end
+
+-- The key of this character's record, then its name as shown, its realm, its first name and its
+-- GUID. The key is the GUID (0.15.2): the one thing two characters never share. A client that
+-- gives none falls back to the name and realm.
 function NS.InventoryKey()
-  local name = UnitName and UnitName("player") or nil
-  if not name or name == "" or name == UNKNOWNOBJECT then return nil end
-  -- The realm as the addon resolves it (0.15.1): build 71037 gives no realm name, and the key
-  -- must stay the one this character was counted under before.
+  local full, first
+  if NS.PlayerName then
+    full, first = NS.PlayerName()
+  else
+    full = UnitName and UnitName("player") or nil
+    if full == "" or full == UNKNOWNOBJECT then full = nil end
+    first = full
+  end
+  if not full then return nil end
+  -- The realm as the addon resolves it (0.15.1): build 71037 gives no realm name.
   local realm = NS.ClientInfo and NS.ClientInfo().realm or (GetRealmName and GetRealmName() or "")
-  return name .. "-" .. realm, name, realm
+  local guid = playerGuid()
+  if guid then return guid, full, realm, first, guid end
+  -- No GUID for this read (a client that keeps it back for a moment): the record this character
+  -- already has, found by its name, so no second one is started beside it. Two records it could
+  -- be (namesakes on a client that gives no surname) and nothing is read or written this time.
+  local db = NS.Db and NS.Db() or nil
+  local inv = db and type(db.inventory) == "table" and db.inventory or nil
+  local hit, hits = nil, 0
+  for k, r in pairs(inv or {}) do
+    if type(r) == "table" and r.id ~= nil and (r.n == full or (full == first and r.u == first)) then
+      hit, hits = k, hits + 1
+    end
+  end
+  if hits > 1 then return nil end
+  return hit or (full .. "-" .. realm), full, realm, first, nil
 end
 
 local function records()
@@ -166,42 +200,90 @@ function NS.InventoryPrune(inv, keep)
   return #keys - keep
 end
 
+-- This character's record under its key, taking over what earlier versions kept for it. Until
+-- 0.15.2 a record was keyed "Name-Realm" by the first name and carries no GUID. Such a record of
+-- this first name, faction and realm is this character's as far as anyone can tell, so it is
+-- moved under the GUID with its bank count; where the game build of 20 November 2026 left a
+-- second one with no realm, the newer bank count is kept and the spare dropped. Two characters
+-- that shared one old record: the first to log in takes it and the other starts fresh, and both
+-- are right once each has been logged in and has visited the bank. A record that says another
+-- realm, faction or server number is someone else and is left alone. Pure on the table.
+function NS.InventoryClaim(inv, key, guid, full, first, realm, faction, server)
+  local r = inv[key]
+  if type(r) ~= "table" then r = nil end
+  if not guid then return r end
+  local function mine(o)
+    if type(o) ~= "table" or o.id ~= nil then return false end
+    if o.n ~= first and o.n ~= full then return false end
+    if o.f ~= nil and faction ~= nil and o.f ~= faction then return false end
+    if o.s ~= nil and server ~= nil and o.s ~= server then return false end
+    -- The same realm, a record that names none (the build of 20 November 2026 made those), or
+    -- the same server number where this client names no realm.
+    return (o.r or "") == realm or (o.r or "") == "" or (realm == "" and o.s ~= nil and o.s == server)
+  end
+  local found = {}
+  for k, o in pairs(inv) do
+    if k ~= key and mine(o) then found[#found + 1] = { k = k, o = o } end
+  end
+  -- The record of this realm first, then the one counted last.
+  table.sort(found, function(a, b)
+    local ar, br = (a.o.r or "") == realm, (b.o.r or "") == realm
+    if ar ~= br then return ar end
+    local at, bt = tonumber(a.o.t) or 0, tonumber(b.o.t) or 0
+    if at ~= bt then return at > bt end
+    return a.k < b.k
+  end)
+  for _, f in ipairs(found) do
+    if not r then
+      -- Stamped at once: a read that stops short of the rest (a blank read as the bank closes)
+      -- must not leave it looking like an old record a namesake could take.
+      r = f.o
+      r.id = guid
+      r.u = first
+      inv[key] = r
+    elseif (tonumber(f.o.bt) or 0) > (tonumber(r.bt) or 0) then
+      r.k = f.o.k or r.k
+      r.bt = f.o.bt
+    end
+    inv[f.k] = nil
+  end
+  if #found > 0 then NS.InventoryChanged() end
+  return r
+end
+
 -- Counts one side now ("bags" or "bank") for this character. Returns the record, or nil when
 -- the containers are not loaded yet (a login before the bags arrive reads no slots at all).
 -- With `keepIfEmptied`, a side that reads empty where it held something is left as it was: the
 -- read as the bank closes can come back blank on some clients.
 -- With `minSlots`, a read of fewer slots than that (bank bags not loaded yet) is left out too.
 function NS.InventorySnapshot(side, now, keepIfEmptied, minSlots)
-  local key, name, realm = NS.InventoryKey()
+  local key, full, realm, first, guid = NS.InventoryKey()
   if not key then return nil end
   local held, slots = readSide(side)
   if slots == 0 or (minSlots and slots < minSlots) then return nil end
   now = now or NS.Now()
   local inv = records()
-  local r = inv[key]
+  local faction = UnitFactionGroup and UnitFactionGroup("player") or nil
+  faction = faction and faction:lower() or nil
+  local server = NS.ServerId and NS.ServerId() or nil
+  local r = NS.InventoryClaim(inv, key, guid, full, first, realm, faction, server)
   if keepIfEmptied and held == "" and type(r) == "table" and (r[side == "bags" and "b" or "k"] or "") ~= "" then return nil end
   if type(r) ~= "table" then
-    r = { n = name, r = realm, t = 0, bt = 0, b = "", k = "" }
+    r = { r = realm, t = 0, bt = 0, b = "", k = "" }
     inv[key] = r
   end
-  local faction = UnitFactionGroup and UnitFactionGroup("player") or nil
-  r.f = faction and faction:lower() or r.f
+  r.id = guid or r.id
+  -- A full name once read is not replaced by the first name alone, when a later session's
+  -- client will not give the surname: the site would take that for another character.
+  local had = type(r.n) == "string" and r.n or ""
+  if full ~= first or had:sub(1, #first + 1) ~= first .. " " then r.n = full end
+  r.u = first
+  -- A realm once known stays: the client of build 71037 names none.
+  if realm ~= "" or r.r == nil then r.r = realm end
+  r.f = faction or r.f
   -- The server number from the GUID (0.15.1), so a record can be told from a same-named
   -- character elsewhere now that the game names no realm.
-  r.s = NS.ServerId and NS.ServerId() or r.s
-  -- 0.15.0 on game build 71037 counted this character again under "Name-" with no realm. Once
-  -- the realm is known again that second record is the same character: its newer bank count is
-  -- kept and the record dropped, so the character is not listed and valued twice.
-  if realm ~= "" then
-    local orphan = inv[name .. "-"]
-    if type(orphan) == "table" and orphan ~= r and (orphan.r or "") == "" and (orphan.f == nil or orphan.f == r.f) then
-      if (tonumber(orphan.bt) or 0) > (tonumber(r.bt) or 0) then
-        r.k = orphan.k or r.k
-        r.bt = orphan.bt
-      end
-      inv[name .. "-"] = nil
-    end
-  end
+  r.s = server or r.s
   -- The market only when it is known: a guess would have the site value these bags on the
   -- Normal realm's prices.
   if NS.ClientMarket then
@@ -331,19 +413,37 @@ function NS.NetWorth(market, priceOf, vendorOf)
   return { gold = gold, items = items, total = gold + items, characters = #used }
 end
 
--- /ahl alts forget <name>: drops a character's record (on any realm with that name).
+-- /ahl alts forget <name>: drops a character's record (on any realm with that name). The full
+-- name ("sneedling herba") names one character. A first name alone is taken when one character
+-- has it; with several, none is dropped and their full names come back second, to be said.
 function NS.InventoryForget(name)
   name = tostring(name or ""):lower()
   if name == "" then return 0 end
-  local inv, n = records(), 0
+  local inv = records()
+  local exact, byFirst = {}, {}
   for k, r in pairs(inv) do
-    if tostring(r.n or ""):lower() == name or k:lower() == name then
-      inv[k] = nil
-      n = n + 1
+    if type(r) == "table" then
+      local n, u = tostring(r.n or ""):lower(), tostring(r.u or ""):lower()
+      if n == name or k:lower() == name then
+        exact[#exact + 1] = k
+      elseif u == name then
+        byFirst[#byFirst + 1] = k
+      end
     end
   end
-  if n > 0 then NS.InventoryChanged() end
-  return n
+  local drop = exact
+  if #drop == 0 then
+    if #byFirst > 1 then
+      local names = {}
+      for _, k in ipairs(byFirst) do names[#names + 1] = tostring(inv[k].n or k) end
+      table.sort(names)
+      return 0, names
+    end
+    drop = byFirst
+  end
+  for _, k in ipairs(drop) do inv[k] = nil end
+  if #drop > 0 then NS.InventoryChanged() end
+  return #drop
 end
 
 -- ---------------------------------------------------------------------------------------------

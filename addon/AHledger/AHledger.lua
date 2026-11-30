@@ -17,7 +17,7 @@
 ]]
 
 local ADDON_NAME, NS = ...
-NS.VERSION = "0.15.1"
+NS.VERSION = "0.16.0"
 
 local MAX_SCANS_PER_MARKET = 3 -- newest scans kept per realm+faction (about 1 MB each at 50k listings)
 local MAX_SCANS_TOTAL = 12 -- hard ceiling on the SavedVariables file across every realm and faction
@@ -260,6 +260,8 @@ local DEFAULTS = {
   -- ahledger.com, and shopping lists from the site.
   inventorySync = true,
   listsPanel = true,
+  -- 0.16.0: your own character's talents, for the build library on ahledger.com.
+  talents = true,
   tooltipLists = true,
 }
 -- Settings written while something is dragged: not worth a "last change" note each frame.
@@ -271,6 +273,9 @@ function NS.Db()
     NS.DbCreated = true -- nothing came from disk this session
   end
   AHledgerDB.version = 2
+  -- The addon that last wrote this file, so AHledger sync can say when it is out of date
+  -- (0.15.2; before that only a scan carried the version).
+  AHledgerDB.addon = NS.VERSION
   if type(AHledgerDB.settings) ~= "table" then AHledgerDB.settings = {} end
   for k, v in pairs(DEFAULTS) do
     if AHledgerDB.settings[k] == nil then AHledgerDB.settings[k] = v end
@@ -397,6 +402,54 @@ function NS.ServerId()
   return nil
 end
 
+-- The site's realm table (0.15.2): server number -> region and kind of realm, settled on the
+-- site from the scans of several players that named their realm, and written into the data file
+-- by AHledger sync 0.2.33 as AHledgerData.servers.list[number] = "region:ruleset". With it a
+-- character is not asked /ahl realm, and a wrong answer is put right. Every value is checked
+-- here: a row that is not exactly a known region and a known kind of realm is no row.
+local TABLE_REGIONS = { us = true, eu = true, kr = true, tw = true, cn = true }
+local TABLE_RULESETS = { normal = true, pvp = true, rp = true, rppvp = true, hardcore = true }
+local function serverRowRaw(server)
+  if type(server) ~= "number" then return nil, nil end
+  local data = rawget(_G, "AHledgerData")
+  local servers = type(data) == "table" and data.servers or nil
+  local list = type(servers) == "table" and servers.list or nil
+  local v = type(list) == "table" and list[server] or nil
+  if type(v) ~= "string" then return nil, nil end
+  local region, ruleset = v:match("^(%l%l):(%l+)$")
+  if not region or not TABLE_REGIONS[region] or not TABLE_RULESETS[ruleset] then return nil, nil end
+  return region, ruleset
+end
+
+-- Korea and Taiwan are the one pair of regions a client can be taken for the other of.
+local function sameRegionFamily(a, b)
+  if a == b then return true end
+  return (a == "kr" or a == "tw") and (b == "kr" or b == "tw")
+end
+
+-- The row for this character's server number, and only when it is a row of the region the
+-- client is in: nothing says a number means the same realm in two regions, so a row of another
+-- region is not this character's.
+local function serverRow(server)
+  local region, ruleset = serverRowRaw(server)
+  if not region then return nil, nil end
+  if not sameRegionFamily(region, detectRegion()) then return nil, nil end
+  return region, ruleset
+end
+NS.ServerRow = serverRow
+
+-- Korea or Taiwan, from a realm name that says so ("CAMWOW KR ...", "CAMWOW TW4 Realm 2 PvP"),
+-- or nil. The site reads names the same way.
+local function regionFromRealm(realm)
+  if type(realm) ~= "string" or realm == "" then return nil end
+  -- The classes are spelled out: %w follows the C locale, and a byte of a Korean or Chinese
+  -- character must never count as a letter beside the token.
+  if realm:find("%f[A-Za-z0-9]TW%d*%f[^A-Za-z0-9]") then return "tw" end
+  if realm:find("%f[A-Za-z0-9]KR%d*%f[^A-Za-z0-9]") then return "kr" end
+  return nil
+end
+NS.RegionFromRealm = regionFromRealm
+
 -- AHledgerDB.realms: `server` is server number -> realm name (given by the client, or named by
 -- a character's records), `ruleset` is server number -> the ruleset the player chose with
 -- /ahl realm, `conflict` marks a number the client named two realms for (its name is then not
@@ -407,7 +460,7 @@ local function realmMemory()
   if type(db) ~= "table" then return nil end
   if type(db.realms) ~= "table" then db.realms = {} end
   local m = db.realms
-  for _, k in ipairs({ "server", "ruleset", "conflict", "forgot", "told" }) do
+  for _, k in ipairs({ "server", "ruleset", "conflict", "forgot", "told", "asked" }) do
     if type(m[k]) ~= "table" then m[k] = {} end
   end
   return m
@@ -427,7 +480,8 @@ local function realmFromRecords(name, faction, server)
   local found
   if type(db.inventory) == "table" then
     for _, r in pairs(db.inventory) do
-      if type(r) == "table" and r.n == name and r.f == faction and (r.s == nil or server == nil or r.s == server) then
+      -- u is the first name, kept beside the full name since 0.15.2.
+      if type(r) == "table" and (r.u or r.n) == name and r.f == faction and (r.s == nil or server == nil or r.s == server) then
         local realm = nonEmpty(r.r)
         if realm then
           if found and found ~= realm then return nil end
@@ -445,6 +499,66 @@ local function plainValue(v)
   if NS.ObserveClear then return NS.ObserveClear(v) end
   return v
 end
+
+-- A Forever character has a first name and a surname, and only the two together are one
+-- character: "Sneedling Herba" and "Sneedling Herbb" are two. UnitName("player") answers with
+-- the first name alone, and until 0.15.2 everything kept per character was kept under that, so
+-- two characters sharing a first name overwrote each other. The surname comes in the second
+-- value, where other clients give a realm: always from UnitFullName for the player, and from
+-- UnitName for every other unit. Each is asked in turn, and an answer is taken only when it
+-- can be nothing but a surname: letters alone (a realm name here has a digit, a space or a
+-- mark) and not the realm as the client names it. Nil on Classic Era, where there are none.
+local surnameKnown
+local surnameAskedAt
+local function asSurname(v)
+  v = nonEmpty(plainValue(v))
+  if not v or #v > 40 then return nil end
+  -- Bytes spelled out, not classes: what counts as a letter must not follow the client's locale,
+  -- and the bytes of an accented letter are all above 127.
+  if v:find("[%z\1-\64\91-\96\123-\127]") then return nil end
+  return v
+end
+
+function NS.PlayerSurname()
+  if surnameKnown then return surnameKnown end
+  if not NS.IsForeverClient() then return nil end
+  -- A client that gives none is asked again a few seconds on, not on every tooltip.
+  local now = NS.Now and NS.Now() or 0
+  if surnameAskedAt and now - surnameAskedAt < 5 and now >= surnameAskedAt then return nil end
+  surnameAskedAt = now
+  local realm = nonEmpty(plainValue(GetRealmName and GetRealmName() or nil))
+  local normalized = nonEmpty(plainValue(GetNormalizedRealmName and GetNormalizedRealmName() or nil))
+  -- The realm name the addon remembers for this character, as written and run together: a realm
+  -- written without ASCII letters would otherwise pass for a surname.
+  local info = NS.ClientInfo and NS.ClientInfo() or nil
+  local remembered = info and nonEmpty(info.realm) or nil
+  local squeezed = remembered and (remembered:gsub("%s+", "")) or nil
+  for _, fname in ipairs({ "UnitFullName", "UnitName", "UnitNameUnmodified" }) do
+    local fn = rawget(_G, fname)
+    if type(fn) == "function" then
+      local ok, _, second = pcall(fn, "player")
+      local s = ok and asSurname(second) or nil
+      if s and s ~= realm and s ~= normalized and s ~= remembered and s ~= squeezed then
+        surnameKnown = s
+        return s
+      end
+    end
+  end
+  return nil
+end
+
+-- The character's name as the game shows it, then the first name and the surname apart:
+-- "Sneedling Herba", "Sneedling", "Herba". With no surname to be had (Classic Era, or a client
+-- that will not say) the first name stands for all of it. Nil until the client knows who it is.
+function NS.PlayerName()
+  local first = nonEmpty(plainValue(UnitName and UnitName("player") or nil))
+  if not first or first == UNKNOWNOBJECT then return nil end
+  local surname = NS.PlayerSurname()
+  if surname and not first:find(" ", 1, true) then return first .. " " .. surname, first, surname end
+  return first, first, nil
+end
+-- A session has one character; the harness plays several.
+NS.PlayerNameTestHooks = { forget = function() surnameKnown, surnameAskedAt = nil, nil end }
 
 -- The realm name: the client's own when it gives one, else the remembered one, else "".
 -- The second value says where it came from: "client", "server" (this server number was seen
@@ -483,8 +597,11 @@ local function resolveRealm()
   end
   -- What the player said outranks a remembered name that says otherwise.
   if realm and source ~= "client" and memory and server then
-    local chosen = memory.ruleset[server]
-    if chosen and rulesetFromRealm(realm) ~= chosen then realm, source = nil, nil end
+    -- The realm table first, then the player's own answer: a remembered name that says
+    -- another kind of realm than either is a wrong memory, and is not used.
+    local _, listed = serverRow(server)
+    local says = listed or memory.ruleset[server]
+    if says and rulesetFromRealm(realm) ~= says then realm, source = nil, nil end
   end
   if server and name and faction and memory then
     realmCache = { realm = realm or "", source = source, server = server }
@@ -507,11 +624,21 @@ function NS.ClientInfo()
   if NS.IsForeverClient() and (realm:lower():find("^classic beta") or NS.Now() < NS.LaunchAt(region)) then
     region = "us"
   end
-  -- The Taiwanese Forever realms are served from the Korean region and share its auction houses,
-  -- so their prices are the KR market's (0.14.4); the site files their scans there too. A Taiwan
-  -- client reports its own region id, which no market carries.
-  if NS.IsForeverClient() and region == "tw" then
-    region = "kr"
+  -- Taiwan and Korea are separate regions with their own auction houses, and the site has had
+  -- TW markets since 23 November 2026 (0.15.2; from 0.14.4 to 0.15.1 a Taiwanese client was
+  -- filed as Korean, which was wrong). The two are told apart by what is surest: the realm name
+  -- when there is one, else the region the client reports. The site's realm table can only
+  -- move a client that says Korea to Taiwan, the one doubtful case; a client that says Taiwan
+  -- is never made Korean by a row, because rows learned from older scans may carry the old
+  -- relabelling.
+  if NS.IsForeverClient() and (region == "kr" or region == "tw") then
+    local named = regionFromRealm(realm)
+    local listed = serverRow(server)
+    if named then
+      region = named
+    elseif listed == "tw" then
+      region = "tw"
+    end
   end
   return {
     build = string.format("%s (%s)", tostring(version), tostring(build)),
@@ -552,14 +679,18 @@ local function rulesetOfMarket(market)
 end
 NS.RulesetOfMarket = rulesetOfMarket
 
--- The ruleset this character plays on, and how it is known: "realm" (the realm name says) or
--- "chosen" (no realm name, and the player said with /ahl realm), or nil when nothing says.
+-- The ruleset this character plays on, and how it is known: "realm" (the realm name says),
+-- "listed" (no realm name, and the site's realm table knows the server number) or "chosen" (the
+-- player said with /ahl realm), or nil when nothing says. The table comes before the player's
+-- answer: it is what several players' named scans agree on, and an answer can be a slip.
 -- Never a guess: a caller that needs some market falls back itself and can say it is unsure.
 -- The pinned market is not asked: it is one setting for every character on the account, and
 -- an alt on another kind of realm would have its scans filed on the pinned one.
 function NS.ClientRuleset()
   local info = clientInfo()
   if info.realm ~= "" then return rulesetFromRealm(info.realm), "realm" end
+  local _, listed = serverRow(info.server)
+  if listed then return listed, "listed" end
   local memory = realmMemory()
   local chosen = memory and info.server and memory.ruleset[info.server] or nil
   if chosen and RULESETS[chosen] then return chosen, "chosen" end
@@ -596,6 +727,62 @@ function NS.SetRealmRuleset(ruleset)
   return true, markScans(server, ruleset)
 end
 
+-- Puts saved scans right by the realm table and by the region this character is now known to
+-- be in (0.15.2). Only scans with no realm name and a server number: a named scan is placed by
+-- its name on the site. Returns how many scans changed, and a line for the player when the
+-- table replaced this character's own /ahl realm answer, said once.
+--  - Kind of realm: every saved scan whose server number the table lists is marked with the
+--    table's answer, whatever it was marked before.
+--  - Region: Korea and Taiwan only, the one pair a client could be filed under wrongly. A scan
+--    of a listed number moves to the table's region; with no row, a scan of this character's
+--    own number saved as Korean moves to Taiwan when the client says Taiwan.
+function NS.ApplyRealmTable()
+  local db = AHledgerDB
+  if type(db) ~= "table" or type(db.scans) ~= "table" then return 0, nil end
+  local info = clientInfo()
+  local changed = 0
+  for _, sc in pairs(db.scans) do
+    if type(sc) == "table" and sc.realm == "" and type(sc.server) == "number" then
+      -- The scan's own region decides whether a row is about it, not this character's.
+      local region, ruleset = serverRowRaw(sc.server)
+      if region and not sameRegionFamily(region, sc.region) then region, ruleset = nil, nil end
+      local touched = false
+      if ruleset and sc.ruleset ~= ruleset then
+        sc.ruleset = ruleset
+        touched = true
+      end
+      if sc.region == "kr" or sc.region == "tw" then
+        -- Only ever Korea to Taiwan, by a row or by this client: see ClientInfo.
+        local to = region == "tw" and "tw" or nil
+        -- With no row, only Korea to Taiwan, and only for this character's own number: a scan
+        -- saved as Korean may be one 0.15.1 relabelled, and this client says Taiwan. A scan
+        -- saved as Taiwanese was placed there on evidence, and is not moved back on the
+        -- client's word alone.
+        if not to and sc.server == info.server and sc.region == "kr" and info.region == "tw" then to = "tw" end
+        if to and sc.region ~= to then
+          sc.region = to
+          touched = true
+        end
+      end
+      if touched then changed = changed + 1 end
+    end
+  end
+  local line
+  local memory = realmMemory()
+  local _, listed = serverRow(info.server)
+  local chosen = memory and info.server and memory.ruleset[info.server] or nil
+  if listed and chosen and chosen ~= listed then
+    -- The answer is dropped, not rewritten: what is kept there is only ever the player's own
+    -- word, so this is said once, and if the row is ever withdrawn the player is asked again.
+    memory.ruleset[info.server] = nil
+    line = string.format("AHledger now knows this realm from other players' scans: it is %s, not %s as it was set with /ahl realm.%s",
+      NS.RULESET_LABEL[listed] or tostring(listed), NS.RULESET_LABEL[chosen] or tostring(chosen),
+      changed > 0 and " Saved scans are marked to match; type /reload and AHledger sync 0.2.33 or newer sends them again" or " Nothing else needs doing")
+  end
+  if changed > 0 or line then NS.ResetRealmCache() end
+  return changed, line
+end
+
 -- Drops what the addon remembers about this server number: the realm name, the choice, and its
 -- trust in this character's older records. For a memory that turned out wrong. Scans marked by
 -- the choice lose the mark, and wait for a new answer.
@@ -607,9 +794,12 @@ function NS.ForgetRealm()
   memory.ruleset[server] = nil
   memory.conflict[server] = nil
   memory.told[server] = nil
+  memory.asked[server] = nil
   memory.forgot[server] = true
   NS.ResetRealmCache()
   markScans(server, nil)
+  -- A realm the table lists keeps its marks: forgetting drops only what this addon remembered.
+  NS.ApplyRealmTable()
   return true
 end
 
@@ -1169,6 +1359,8 @@ finishScan = function()
     used and " Your prices use it now." or "", tail))
   if unsendable then
     print_("this scan cannot be sent yet: " .. (NS.MarketUnknownText() or "type /ahl realm to say which kind of realm this is") .. ".")
+    -- The same question as a dialog (RealmAsk.lua): the chat line is easy to miss.
+    if NS.AskRealm then pcall(NS.AskRealm, "scan") end
   end
   -- What the scan found, right here in chat, so the scan button pays off without opening anything.
   if db.settings.scanSummary and NS.DealSummary and NS.ScanSummaryText then
@@ -1466,6 +1658,13 @@ function NS.Status()
   if caught and caught.msg then
     print_(string.format("caught error in %s: %s. Send this line through ahledger.com/contact.", caught.what or "?", caught.msg))
   end
+  -- The name the bags, bank and gold are kept under (0.15.2), so a player can see it is read whole.
+  if NS.IsForeverClient() then
+    local full, _, surname = NS.PlayerName()
+    if full then
+      print_("character: " .. full .. (surname and "" or " (the game gave no surname; characters are still kept apart in game)"))
+    end
+  end
   print_(string.format("v%s%s | %s %s %s | market %s | auto-scan %s | contribute %s | %d scan(s) stored | %d source line(s) | %d quest(s)",
     NS.VERSION, db.settings.scannerOnly and " (scanner only)" or "", NS.RealmText(info), info.faction, info.region, market,
     db.settings.autoScan and "on" or "off", db.settings.contribute and "on" or "off", #db.scans,
@@ -1565,26 +1764,32 @@ SlashCmdList["AHLEDGER"] = function(msg)
     if v == "forget" then
       print_(NS.ForgetRealm() and "forgot what was remembered about this realm." or "the game has not named this character yet; try again in a moment.")
     elseif v ~= "" then
+      local _, listed = NS.ServerRow(info.server)
       if info.realmSource == "client" then
         print_("the game names this realm (" .. info.realm .. "), so there is nothing to set.")
+      elseif listed then
+        print_(string.format("AHledger knows this realm from other players' scans: it is %s, so there is nothing to set. If that is wrong, tell us through the contact page on ahledger.com.", NS.RULESET_LABEL[listed] or listed))
       elseif not NS.RulesetOfMarket("forever/" .. v .. "/horde/us") then
         print_("usage: /ahl realm normal|pvp|rp|rppvp|hardcore (normal is a PvE realm), or /ahl realm forget")
       else
         local ok, marked = NS.SetRealmRuleset(v)
+        if NS.RealmAskRefresh then pcall(NS.RealmAskRefresh) end
         if not ok then
           print_("the game has not named this character yet; try again in a moment.")
         else
           print_(string.format("this character's realm is set to %s.%s%s", NS.RULESET_LABEL[v] or v,
             NS.Setting("market") ~= "" and " Prices still follow your pinned market; /ahl market detect goes back to this realm's." or "",
-            marked > 0 and string.format(" %d saved scan(s) are marked to match: type /reload and AHledger sync 0.2.32 or newer sends them.", marked) or ""))
+            marked > 0 and string.format(" %d saved scan(s) are marked to match: type /reload and AHledger sync 0.2.33 or newer sends them.", marked) or ""))
         end
       end
     end
     if v == "" or v == "forget" then
       info = clientInfo()
-      local ruleset = NS.ClientRuleset()
+      local ruleset, how = NS.ClientRuleset()
       if info.realm ~= "" then
         print_(string.format("realm: %s (%s)", info.realm, info.realmSource == "client" and "named by the game" or "remembered from before the game stopped naming it; /ahl realm forget if that is wrong"))
+      elseif ruleset and how == "listed" then
+        print_(string.format("realm: %s, known from other players' scans of this realm", NS.RULESET_LABEL[ruleset] or ruleset))
       elseif ruleset then
         print_(string.format("realm: %s, as you set it with /ahl realm", NS.RULESET_LABEL[ruleset] or ruleset))
       else
@@ -1614,6 +1819,8 @@ SlashCmdList["AHLEDGER"] = function(msg)
     for _, line in ipairs(NS.PaceHelp and NS.PaceHelp() or {}) do print_(line) end
   elseif cmd == "list" or cmd == "lists" then
     if NS.ListCommand then NS.ListCommand(arg) end
+  elseif cmd == "talents" or cmd == "talent" then
+    if NS.TalentsStatus then NS.TalentsStatus() end
   elseif cmd == "alts" or cmd == "bank" then
     if NS.AltsCommand then NS.AltsCommand(cmd, arg) end
   elseif cmd == "pulse" then
@@ -1668,6 +1875,18 @@ AHledger:SetScript("OnEvent", function(_, event, arg1)
     end
     -- Build 71037 names no realm: when neither this character's saved records nor the player
     -- say which auction house this is, say so rather than show Normal prices as fact.
+    -- The realm table sync brought down: saved scans are put right by it before anything reads
+    -- them, and a /ahl realm answer it replaces is said once.
+    local okTable, _, tableLine = pcall(NS.ApplyRealmTable)
+    if okTable and tableLine then print_(tableLine .. ".") end
+    -- Once: a Taiwanese character whose prices are pinned to a Korea market, as was right up
+    -- to 0.15.1. The pin is the player's and is not changed; they are told how to move.
+    local pin = NS.Setting("market")
+    local dbNow = ensureDb()
+    if NS.IsForeverClient() and clientInfo().region == "tw" and type(pin) == "string" and pin:find("/kr$") and not dbNow.twPinTold then
+      dbNow.twPinTold = true
+      print_("this character is on a Taiwanese realm, and AHledger now has Taiwan markets of their own. Your prices are pinned to a Korea market; /ahl market detect switches to this realm's market.")
+    end
     local unknown = NS.MarketUnknownText()
     if unknown then print_(unknown) end
     local remembered = NS.RememberedRealmText()

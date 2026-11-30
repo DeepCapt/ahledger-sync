@@ -156,7 +156,11 @@ end
 function NS.AltsCommand(cmd, arg)
   local sub, rest = tostring(arg or ""):match("^(%S*)%s*(.-)$")
   if cmd == "alts" and (sub or ""):lower() == "forget" then
-    local n = NS.InventoryForget(rest)
+    local n, several = NS.InventoryForget(rest)
+    if several then
+      NS.Print("several characters are named " .. rest .. ": say which with the full name (" .. table.concat(several, ", ") .. ")")
+      return 0
+    end
     NS.Print(n > 0 and ("forgot " .. rest .. "; it is counted again when it logs in") or ("no character named " .. tostring(rest) .. " is counted"))
     if n > 0 and NS.Setting("inventorySync") then NS.Print("to remove it from ahledger.com/networth as well, press Forget there") end
     return n
