@@ -48,7 +48,8 @@ end
 function NS.ParseTable(text)
   if type(text) ~= "string" then return nil, "empty" end
   text = text:gsub("^%s+", "")
-  local header, rest = text:match("^([^\n]+)\n?(.*)$")
+  -- The header ends at a line break or, like the rows, at a semicolon.
+  local header, rest = text:match("^([^\n;]+)[\n;]?(.*)$")
   if not header then return nil, "empty" end
   -- The client escapes every pipe typed or pasted into an edit box as "||" (a lone pipe starts
   -- a colour or link code), so a table pasted with /ahl import arrives with a doubled header.
@@ -327,11 +328,67 @@ function NS.ImportTable(text)
   if not market then return nil, updated end
   local db = NS.Db()
   db.tables = db.tables or {}
-  local _, body = text:gsub("^%s+", ""):match("^([^\n]+)\n?(.*)$")
+  local _, body = text:gsub("^%s+", ""):match("^([^\n;]+)[\n;]?(.*)$")
   db.tables[market] = { updated = updated or NS.Now(), count = n, text = body }
   cache[market] = nil
   if NS.CrossMarketReset then NS.CrossMarketReset() end
   return market, n
+end
+
+-- A paste caught one character at a time (0.16.1). A market's table is some 300,000 characters
+-- on 7,000 lines, and an edit box that has to lay all of that out hangs or closes the game. So the
+-- import box keeps only a little text, and its OnChar handler hands every character of the paste
+-- here instead: the client sends them all in the frame the paste lands in, whether or not the box
+-- had room for them. `now` is GetTime(), which holds still within a frame, so a new value means a
+-- new paste (or a key typed by hand, a burst of one).
+function NS.NewPaste()
+  local buf, n, stamp = {}, 0, nil
+  local paste = {}
+  -- Takes one character; true when it is the first of a new burst.
+  function paste.Char(c, now)
+    local fresh = stamp ~= now
+    if fresh then buf, n, stamp = {}, 0, now end
+    n = n + 1
+    buf[n] = c
+    return fresh
+  end
+  -- The burst as one string with the number of characters caught, and forgets it. Line ends
+  -- come out as a line feed whichever way the client sent them: CR LF, or a CR by itself.
+  function paste.Take()
+    local text, count = table.concat(buf), n
+    text = text:gsub("\r\n", "\n"):gsub("\r", "\n")
+    buf, n, stamp = {}, 0, nil
+    return text, count
+  end
+  return paste
+end
+
+-- What the import window says about a paste it caught, and whether it is a table to import.
+-- A table that arrived short is still offered, with the count, so the player can paste again.
+function NS.PasteNote(text)
+  local kb = math.max(1, math.floor(#text / 1024 + 0.5))
+  local market, why, _, n = NS.ParseTable(text)
+  local head = text:sub(1, 200):gsub("||", "|")
+  local declared = tonumber(head:match("^%s*%w+|[%w/%-]+|%d+|(%d+)"))
+  if not market then
+    if #text > 2000 and head:find("^%s*" .. FORMAT .. "|") and not text:find("[\n;]") then
+      return string.format("%d KB arrived without its line breaks and cannot be read. Use AHledger sync, and tell us at ahledger.com/contact.", kb), false
+    end
+    return string.format("%d KB received, but %s.", kb, why == "no rows" and "it holds no prices" or "it is not an AHledger price table"), false
+  end
+  local label = NS.MarketLabel and NS.MarketLabel(market) or market
+  if declared and n < declared then
+    return string.format("Only %d of %d prices for %s arrived. Press Import to use them, or paste again.", n, declared, label), true
+  end
+  return string.format("%d KB received: %d %s for %s. Press Import.", kb, n, n == 1 and "price" or "prices", label), true
+end
+
+-- Why an import was refused, in words for the window: ParseTable answers in two or three.
+function NS.ImportWhy(reason)
+  if reason == nil or reason == "empty" then return "there is nothing to import. Paste a price table first." end
+  if reason == "no rows" then return "the table holds no prices." end
+  if reason == "not an AHledger price table" then return "that is not an AHledger price table." end
+  return tostring(reason)
 end
 
 -- True while the market is priced from the seed that ships with the addon.

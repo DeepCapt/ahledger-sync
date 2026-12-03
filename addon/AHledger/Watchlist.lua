@@ -22,6 +22,11 @@ local UI = NS.UI
 local GetItemInfo = (C_Item and C_Item.GetItemInfo) or GetItemInfo
 
 local ALERT_LOG_MAX = 30
+-- The import box: bytes of a paste it shows, and the shortest burst of characters counted as one.
+local PASTE_SHOWN = 2000
+local PASTE_MIN = 200
+-- Box text shorter than this that is no table is taken for stray keys after a paste.
+local STRAY_MAX = 20
 local importFrame = nil
 local tab = { selected = nil }
 
@@ -547,25 +552,64 @@ function NS.ShowImport()
     box:SetAutoFocus(true)
     box:SetFontObject(ChatFontNormal)
     box:SetWidth(460)
-    box:SetMaxLetters(0)
+    -- The box holds little, and a paste is caught whole by OnChar instead (NS.NewPaste says
+    -- why); the box is then emptied and the line under it says what arrived. Text put in the
+    -- box after that, typed or a short paste, is what Import reads.
+    box:SetMaxBytes(PASTE_SHOWN)
     box:SetScript("OnEscapePressed", function() importFrame:Hide() end)
     scroll:SetScrollChild(box)
     importFrame.box = box
+    local status = UI.Muted(importFrame, "", 16, -256, 370)
+    importFrame.status = status
+    local paste = NS.NewPaste()
+    local function pasteLanded(self)
+      self:SetScript("OnUpdate", nil)
+      local text, count = paste.Take()
+      if count < PASTE_MIN then return end
+      local note, ok = NS.PasteNote(text)
+      importFrame.pasted = ok and text or nil
+      self:SetText("")
+      status:SetText(note)
+    end
+    box:SetScript("OnChar", function(self, c)
+      if paste.Char(c, GetTime()) then self:SetScript("OnUpdate", pasteLanded) end
+    end)
+    -- Closed by any route: let go of the paste, and of one still waiting for its frame.
+    importFrame:SetScript("OnHide", function()
+      box:SetScript("OnUpdate", nil)
+      paste.Take()
+      importFrame.pasted = nil
+      status:SetText("")
+    end)
 
     local button = UI.Button(importFrame, "Import", 100, function()
-      local market, count = NS.ImportTable(box:GetText())
+      -- What is in the box goes first: it was put there after any paste that was caught. A
+      -- few stray characters there (Enter or a key pressed after a paste) are not an attempt at a
+      -- table, so the caught paste is imported; anything longer that fails is reported as it is.
+      local typed = box:GetText() or ""
+      local market, count
+      if typed:find("%S") then market, count = NS.ImportTable(typed) end
+      if not market and importFrame.pasted and #typed < STRAY_MAX then
+        market, count = NS.ImportTable(importFrame.pasted)
+      end
       if market then
-        NS.Print(string.format("imported %d prices for %s", count, market))
+        NS.Print(string.format("imported %d %s for %s", count, count == 1 and "price" or "prices", NS.MarketLabel(market)))
+        importFrame.pasted = nil
+        status:SetText("")
         box:SetText("")
         importFrame:Hide()
         NS.CheckAlerts()
         if NS.RefreshBar then NS.RefreshBar() end
       else
-        NS.Print("import failed: " .. tostring(count))
+        local why = NS.ImportWhy(count)
+        NS.Print("import failed: " .. why)
+        status:SetText("Import failed: " .. why)
       end
     end)
     button:SetPoint("BOTTOMRIGHT", -16, 14)
   end
+  importFrame.pasted = nil
+  importFrame.status:SetText("")
   importFrame.box:SetText("")
   importFrame:Show()
   importFrame.box:SetFocus()
