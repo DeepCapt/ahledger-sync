@@ -332,9 +332,8 @@ fn save_settings(
     Ok(public_settings(next, false))
 }
 
-/// Look for `WTF/Account/*/SavedVariables/AHledger.lua` under the usual install locations.
-#[tauri::command]
-fn detect_saved_variables() -> Vec<String> {
+/// Where World of Warcraft is usually installed, whether or not anything is there.
+fn wow_roots() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     #[cfg(target_os = "windows")]
     {
@@ -363,7 +362,57 @@ fn detect_saved_variables() -> Vec<String> {
             roots.push(PathBuf::from(&home).join(".wine/drive_c/Program Files (x86)/World of Warcraft"));
         }
     }
+    roots
+}
 
+/// How far a first setup has got, so the window can name the one step that is missing where
+/// Detect used to say only that it found nothing. `game`: a World of Warcraft folder with a
+/// game client in it. `addon`: the AHledger addon in one of its clients. `saved`: the file the
+/// addon writes, which the game creates at the first logout or /reload after the addon ran.
+#[derive(Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct InstallState {
+    game: bool,
+    addon: bool,
+    saved: bool,
+}
+
+fn install_state_in(roots: &[PathBuf]) -> InstallState {
+    let mut state = InstallState { game: false, addon: false, saved: false };
+    for root in roots {
+        let Ok(flavors) = fs::read_dir(root) else { continue };
+        for flavor in flavors.flatten() {
+            let dir = flavor.path();
+            // A game client folder: _forever_, _classic_era_, _retail_ and so on.
+            let named = flavor.file_name().to_string_lossy().starts_with('_');
+            if !named || !dir.is_dir() {
+                continue;
+            }
+            state.game = true;
+            let toc = dir.join("Interface").join("AddOns").join("AHledger").join("AHledger.toc");
+            if toc.is_file() {
+                state.addon = true;
+            }
+            let Ok(accounts) = fs::read_dir(dir.join("WTF").join("Account")) else { continue };
+            for account in accounts.flatten() {
+                if account.path().join("SavedVariables").join(SAVED_VARIABLES_FILE).is_file() {
+                    state.saved = true;
+                }
+            }
+        }
+    }
+    state
+}
+
+#[tauri::command]
+fn diagnose_install() -> InstallState {
+    install_state_in(&wow_roots())
+}
+
+/// Look for `WTF/Account/*/SavedVariables/AHledger.lua` under the usual install locations.
+#[tauri::command]
+fn detect_saved_variables() -> Vec<String> {
+    let roots = wow_roots();
     let mut found: Vec<(SystemTime, String)> = Vec::new();
     for root in roots {
         let Ok(flavors) = fs::read_dir(&root) else { continue };
@@ -575,6 +624,8 @@ pub struct UpdateInfo {
     pub download_url: String,
     pub page: String,
     pub released: String,
+    /// The newest AHledger addon release the site names, digits and dots only, or empty.
+    pub addon_latest: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -586,6 +637,24 @@ struct VersionDoc {
     download_url: String,
     #[serde(default)]
     page: String,
+    #[serde(default)]
+    addon_version: Option<String>,
+}
+
+/// A version of digits and dots ("0.15.2"), or empty for anything else: it is shown to the
+/// player and compared, never trusted to be well formed.
+fn plain_version(v: Option<&str>) -> String {
+    match v {
+        Some(s)
+            if !s.is_empty()
+                && s.len() <= 16
+                && s.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                && s.bytes().any(|b| b.is_ascii_digit()) =>
+        {
+            s.to_string()
+        }
+        _ => String::new(),
+    }
 }
 
 /// Dotted numeric versions: true when `latest` is strictly newer than `current`. Anything that
@@ -639,6 +708,7 @@ async fn check_for_update() -> Result<UpdateInfo, String> {
         download_url: doc.download_url,
         page: if doc.page.is_empty() { format!("{SITE_URL}/download") } else { doc.page },
         released: doc.released,
+        addon_latest: plain_version(doc.addon_version.as_deref()),
     })
 }
 
@@ -923,6 +993,13 @@ async fn upload_pvp_points(app: AppHandle, body: String) -> Result<UploadResult,
     signed_post(&app, "/v1/upload/pvp-points", body, true).await
 }
 
+/// Gzip, sign, and POST the talents the addon read on the player's own characters to
+/// `/v1/upload/talents` (0.2.34).
+#[tauri::command]
+async fn upload_talents(app: AppHandle, body: String) -> Result<UploadResult, String> {
+    signed_post(&app, "/v1/upload/talents", body, true).await
+}
+
 /// Gzip, sign, and POST the players the addon saw to `/v1/upload/sightings` (0.2.25).
 #[tauri::command]
 async fn upload_sightings(app: AppHandle, body: String) -> Result<UploadResult, String> {
@@ -995,6 +1072,9 @@ pub struct RefreshResult {
     /// good table is written instead while there is one.
     #[serde(rename = "pvpError")]
     pub pvp_error: Option<String>,
+    /// Why the realm table was not refreshed, when it was not; the prices are unaffected.
+    #[serde(rename = "realmError")]
+    pub realm_error: Option<String>,
 }
 
 /// The counts `/v1/upload/stats` answers with: nothing about which items or realms.
@@ -1345,6 +1425,17 @@ async fn refresh_price_tables(
         }
         pvp_error = problem;
     }
+    let mut realm_error = None;
+    // The realm table: which region and kind of realm a character's server number is, so the
+    // addon need not ask the player. Left out when the site has none or it does not read; the
+    // addon then asks as before.
+    if settings.game == "forever" {
+        let (lua, problem) = fetch_realm_servers(&app, &client, &base, &settings.game).await;
+        if let Some(lua) = lua {
+            out.push_str(&lua);
+        }
+        realm_error = problem;
+    }
     let contribution = fetch_contribution(&app).await;
     if let Some(c) = contribution.as_ref() {
         out.push_str(&render_contribution(c));
@@ -1424,6 +1515,7 @@ async fn refresh_price_tables(
         lists: lists_summary,
         pvp: pvp_rows,
         pvp_error,
+        realm_error,
     })
 }
 
@@ -1610,6 +1702,142 @@ async fn fetch_pvp_table(
         Ok(None) => (None, None),
         Err(e) => from_cache(e),
     }
+}
+
+/// The most rows a realm table may have; the site serves far fewer.
+const MAX_REALM_SERVER_ROWS: usize = 5000;
+
+/// Downloads the realm table and renders its Lua block. The second value is a problem to log.
+///
+/// The last table that read is kept on disk and used only when the site cannot be reached (a
+/// network error or a status that is not a success), so one failed refresh does not take the
+/// table away from the game for half an hour. An answer from the site always wins: a table with
+/// no rows removes the kept one, so a table the site withdraws is gone at the next refresh, and
+/// one that does not read is not written and not replaced by the kept one.
+async fn fetch_realm_servers(
+    app: &AppHandle,
+    client: &reqwest::Client,
+    base: &str,
+    game: &str,
+) -> (Option<String>, Option<String>) {
+    let kept_path = app
+        .path()
+        .app_data_dir()
+        .ok()
+        .map(|d| d.join(format!("realmservers-{game}.txt")));
+    let from_kept = |problem: String| {
+        let kept = kept_path
+            .as_ref()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|t| render_realm_servers(game, &t).ok().flatten());
+        (kept, Some(problem))
+    };
+    // Its own, shorter limit: the prices are written after this, and must not wait a minute
+    // on a table the addon can do without.
+    let res = match client
+        .get(format!("{base}/v1/realmservers/{game}"))
+        .header("accept-encoding", "identity")
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return from_kept(format!("download failed: {}", net_err(e))),
+    };
+    let status = res.status().as_u16();
+    if !(200..300).contains(&status) {
+        return from_kept(format!("HTTP {status}"));
+    }
+    if res.content_length().is_some_and(|n| n > MAX_TABLE_BYTES as u64) {
+        return (None, Some("the table is too large".to_string()));
+    }
+    let bytes = match res.bytes().await {
+        Ok(b) => b,
+        Err(e) => return from_kept(format!("download failed: {}", net_err(e))),
+    };
+    let Ok(text) = String::from_utf8(bytes.to_vec()) else {
+        return (None, Some("the table is not text".to_string()));
+    };
+    match render_realm_servers(game, &text) {
+        Ok(Some(lua)) => {
+            if let Some(p) = kept_path.as_ref() {
+                if let Some(d) = p.parent() {
+                    let _ = fs::create_dir_all(d);
+                }
+                let _ = fs::write(p, &text);
+            }
+            (Some(lua), None)
+        }
+        Ok(None) => {
+            if let Some(p) = kept_path.as_ref() {
+                let _ = fs::remove_file(p);
+            }
+            (None, None)
+        }
+        Err(e) => (None, Some(e)),
+    }
+}
+
+/// Validates the realm table and renders the Lua block the addon reads
+/// (`AHledgerData.servers = { at, list = { [number] = "region:ruleset" } }`). The game runs this
+/// file, so every byte is checked: a row is a server number, a known region and a known kind of
+/// realm, and nothing else. All or nothing: one row that fails, a number listed twice or a count
+/// that does not match the header drops the whole table, because half a table could leave a
+/// player's realm out and a wrong row files scans on the wrong auction house. Returns `None`
+/// for a table with no rows.
+fn render_realm_servers(game: &str, text: &str) -> Result<Option<String>, String> {
+    if text.len() > MAX_TABLE_BYTES {
+        return Err("realm table is too large".to_string());
+    }
+    let mut lines = text.split('\n');
+    let header = lines.next().unwrap_or("");
+    let parts: Vec<&str> = header.split('|').collect();
+    let digits = |s: &str, max: usize| !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_digit());
+    if parts.len() != 4 || parts[0] != "AHR1" || parts[1] != game || !digits(parts[2], 12) || !digits(parts[3], 6) {
+        return Err("unexpected realm table header".to_string());
+    }
+    let at: u64 = parts[2].parse().map_err(|_| "realm table has a bad timestamp".to_string())?;
+    let count: usize = parts[3].parse().map_err(|_| "realm table has a bad count".to_string())?;
+    const REGIONS: [&str; 5] = ["us", "eu", "kr", "tw", "cn"];
+    const RULESETS: [&str; 5] = ["normal", "pvp", "rp", "rppvp", "hardcore"];
+    let mut seen = std::collections::HashSet::new();
+    let mut rows: Vec<String> = Vec::new();
+    let rest: Vec<&str> = lines.collect();
+    for (i, line) in rest.iter().enumerate() {
+        // The text ends with a newline, so the last piece is empty; an empty line anywhere else
+        // is not a row.
+        if line.is_empty() && i == rest.len() - 1 {
+            continue;
+        }
+        let fields: Vec<&str> = line.split(':').collect();
+        if fields.len() != 3
+            || !digits(fields[0], 10)
+            || fields[0].starts_with('0')
+            || !REGIONS.contains(&fields[1])
+            || !RULESETS.contains(&fields[2])
+        {
+            return Err("realm table has a row that is not a row".to_string());
+        }
+        let server: u64 = fields[0].parse().map_err(|_| "realm table has a bad number".to_string())?;
+        if server > 2_000_000_000 || !seen.insert(server) {
+            return Err("realm table lists a number twice or out of range".to_string());
+        }
+        rows.push(format!("[{}] = \"{}:{}\"", server, fields[1], fields[2]));
+        if rows.len() > MAX_REALM_SERVER_ROWS {
+            return Err("realm table has too many rows".to_string());
+        }
+    }
+    if rows.len() != count {
+        return Err("realm table row count does not match its header".to_string());
+    }
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "AHledgerData.servers = {{ at = {}, list = {{ {} }} }}\n",
+        at,
+        rows.join(", ")
+    )))
 }
 
 /// Validates the PvP table and renders the Lua block the tooltip reads
@@ -1808,6 +2036,7 @@ pub fn run() {
             get_settings,
             save_settings,
             detect_saved_variables,
+            diagnose_install,
             read_scan_file,
             watch_file,
             upload_scan,
@@ -1817,6 +2046,7 @@ pub fn run() {
             upload_inventory,
             upload_sightings,
             upload_pvp_points,
+            upload_talents,
             check_for_update,
             open_site_url,
             price_table_path,
@@ -2139,6 +2369,74 @@ b	c"), "a b c");
     }
 
     #[test]
+    fn realm_table_renders_numbers_regions_and_realm_types_only() {
+        let lua = super::render_realm_servers("forever", "AHR1|forever|1795435200|2\n6928:us:rp\n6935:us:rppvp\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lua,
+            "AHledgerData.servers = { at = 1795435200, list = { [6928] = \"us:rp\", [6935] = \"us:rppvp\" } }\n"
+        );
+        assert_eq!(super::render_realm_servers("forever", "AHR1|forever|1|0\n").unwrap(), None);
+        assert_eq!(super::render_realm_servers("forever", "AHR1|forever|1|0").unwrap(), None);
+        // No newline at the end, and the largest number an upload may carry.
+        assert_eq!(
+            super::render_realm_servers("forever", "AHR1|forever|01|1\n2000000000:tw:hardcore").unwrap().unwrap(),
+            "AHledgerData.servers = { at = 1, list = { [2000000000] = \"tw:hardcore\" } }\n"
+        );
+        let many: String = (1..=5001).map(|n| format!("{n}:us:pvp\n")).collect();
+        assert!(super::render_realm_servers("forever", &format!("AHR1|forever|1|5001\n{many}")).is_err());
+    }
+
+    #[test]
+    fn realm_table_is_refused_whole_when_anything_is_off() {
+        for bad in [
+            "",
+            "AHP1|forever|1|0\n",
+            "AHR1|classic|1|0\n",
+            "AHR1|forever|1|2\n6928:us:rp\n",
+            "AHR1|forever|1|1\n6928:us:rp\n6935:us:rp\n",
+            "AHR1|forever|1|2\n6928:us:rp\n6928:us:pvp\n",
+            "AHR1|forever|1|1\n6928:xx:rp\n",
+            "AHR1|forever|1|1\n6928:us:arena\n",
+            "AHR1|forever|1|1\n6928:us:era\n",
+            "AHR1|forever|1|1\n06928:us:rp\n",
+            "AHR1|forever|1|1\n6928:US:rp\n",
+            "AHR1|forever|1|1\n6928:us:rp\" } } os.exit() --\n",
+            "AHR1|forever|1|1\n6928:us:rp]]\n",
+            "AHR1|forever|1|1\n\n6928:us:rp\n",
+            "AHR1|forever|1|1\n6928:us:rp\r\n",
+            "AHR1|forever|1|1\n99999999999:us:rp\n",
+            "AHR1|forever|1|1\n3000000000:us:rp\n",
+            "AHR1|forever|x|1\n6928:us:rp\n",
+            "AHR1|forever|1|1|extra\n6928:us:rp\n",
+            "\u{feff}AHR1|forever|1|1\n6928:us:rp\n",
+            "AHR1|forever|1|1\r\n6928:us:rp\n",
+            "AHR1|forever|1|1\n6928:us:rp\0\n",
+            "AHR1|forever|1|1\n6928:us:rp \n",
+            "AHR1|forever|1|1\n6928:us:rp:x\n",
+            "AHR1|forever|1|1\n0:us:rp\n",
+            "AHR1|forever|1|1\n+1:us:rp\n",
+            "AHR1|forever|1|1\n\u{0666}\u{0669}:us:rp\n",
+            "AHR1|forever|1|1\n6928:us:rp\n\n",
+            "AHR1|forever|1234567890123|1\n6928:us:rp\n",
+            "AHR1|forever|1|1234567\n6928:us:rp\n",
+        ] {
+            assert!(super::render_realm_servers("forever", bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn addon_version_from_the_site_is_digits_and_dots_or_nothing() {
+        assert_eq!(super::plain_version(Some("0.15.2")), "0.15.2");
+        assert_eq!(super::plain_version(None), "");
+        assert_eq!(super::plain_version(Some("")), "");
+        assert_eq!(super::plain_version(Some("...")), "");
+        assert_eq!(super::plain_version(Some("0.15.2<b>")), "");
+        assert_eq!(super::plain_version(Some("12345678901234567")), "");
+    }
+
+    #[test]
     fn pvp_table_renders_letters_and_digits_only() {
         let text = "AHP1|us|1794074400|2\nAlla Jin:5:1234\nPacalkirály Rezsibiztos:0:7\n";
         let (lua, rows) = render_pvp_table("us", text).unwrap().unwrap();
@@ -2182,6 +2480,34 @@ b	c"), "a b c");
         assert!(render_pvp_table("us", &huge).is_err());
         assert!(render_pvp_table("us", "AHP1|eu|1|1\nAlla Jin:5:1\n").is_err());
         assert!(render_pvp_table("us", "AHL1|us|1|1\nAlla Jin:5:1\n").is_err());
+    }
+
+    #[test]
+    fn install_state_names_the_missing_step() {
+        use super::{install_state_in, InstallState};
+        let root = std::env::temp_dir().join(format!("ahledger-sync-install-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let roots = vec![root.clone(), root.join("nowhere")];
+        // No World of Warcraft folder at all.
+        assert_eq!(install_state_in(&roots), InstallState { game: false, addon: false, saved: false });
+        // A folder with something in it that is not a game client.
+        fs::create_dir_all(root.join("Launcher")).unwrap();
+        assert_eq!(install_state_in(&roots), InstallState { game: false, addon: false, saved: false });
+        // A game client, no addon.
+        let flavor = root.join("_forever_");
+        fs::create_dir_all(&flavor).unwrap();
+        assert_eq!(install_state_in(&roots), InstallState { game: true, addon: false, saved: false });
+        // The addon installed, the game not yet run with it.
+        let addon = flavor.join("Interface").join("AddOns").join("AHledger");
+        fs::create_dir_all(&addon).unwrap();
+        fs::write(addon.join("AHledger.toc"), "## Interface: 16001\n").unwrap();
+        assert_eq!(install_state_in(&roots), InstallState { game: true, addon: true, saved: false });
+        // The saved file written at the first logout.
+        let sv = flavor.join("WTF").join("Account").join("1#1").join("SavedVariables");
+        fs::create_dir_all(&sv).unwrap();
+        fs::write(sv.join("AHledger.lua"), "AHledgerDB = {}\n").unwrap();
+        assert_eq!(install_state_in(&roots), InstallState { game: true, addon: true, saved: true });
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

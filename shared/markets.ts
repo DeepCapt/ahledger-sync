@@ -121,10 +121,14 @@ export const FOREVER_BETA_REALM = /^classic beta\b/i;
  * launch and uploaded after it is still placed where it was taken.
  *
  * Forever's Taiwanese realms ("CAMWOW TW4 Realm 2 PvP") are served from the Korean region and
- * their clients report KR, so the KR markets hold them. A scan that says TW (a client reporting
- * region 4, or the sync app's fallback set to Taiwan) goes to the same KR markets: Forever has
- * no separate TW houses.
+ * their clients can report KR, but they have their own auction houses (no auction in common
+ * with the Korean ones, 2026-11-23), so they have their own TW markets. Between those two
+ * regions the realm's name decides when it names one; a scan with no name (client build
+ * 1.60.1.71037 on) keeps the region it came with, which addon 0.15.2 works out itself.
  */
+export const FOREVER_TW_REALM = /\bTW\d*\b/;
+export const FOREVER_KR_REALM = /\bKR\d*\b/;
+
 export function marketRegionFor(
   gameSlug: string,
   region: Region,
@@ -134,7 +138,8 @@ export function marketRegionFor(
   if (gameSlug !== 'forever') return region;
   if (FOREVER_BETA_REALM.test(realmName.trim())) return 'us';
   if (observedAt < launchAtFor(region)) return 'us';
-  if (region === 'tw') return 'kr';
+  if (region === 'kr' && FOREVER_TW_REALM.test(realmName)) return 'tw';
+  if (region === 'tw' && FOREVER_KR_REALM.test(realmName)) return 'kr';
   return region;
 }
 
@@ -333,7 +338,7 @@ export const BLIZZARD_CLASSIC_AH_ID: Record<Faction, number> = {
  * Which markets have no prices yet and why, as one sentence: "RP Alliance US and RP Horde US are
  * not open in the beta yet, the eight EU markets open with the game at midnight CET on 5 November,
  * and the eight CN markets open with the game at 6 am China time on 5 November." Empty when the
- * list is. Regions come in the order US, EU, CN, KR, then anything else.
+ * list is. Regions come in the order US, EU, CN, KR, TW, then anything else.
  */
 export function unopenedSummary(
   unopened: Array<{ label: string; slug: string }>,
@@ -342,7 +347,7 @@ export function unopenedSummary(
   const and = (xs: string[]) =>
     xs.length <= 1 ? (xs[0] ?? '') : `${xs.slice(0, -1).join(', ')} and ${xs.at(-1)}`;
   const be = (xs: unknown[]) => (xs.length === 1 ? 'is' : 'are');
-  const order = ['us', 'eu', 'cn', 'kr'];
+  const order = ['us', 'eu', 'cn', 'kr', 'tw'];
   const regions = [...new Set(unopened.map((m) => regionOfSlug(m.slug)))].sort((a, b) => {
     const ia = order.indexOf(a);
     const ib = order.indexOf(b);

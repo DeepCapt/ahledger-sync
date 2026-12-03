@@ -10,6 +10,19 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
 import {
+  initialSteps,
+  installAdvice,
+  setupHtml,
+  setupSummary,
+  shortPath,
+  withStep,
+  TODO_TEXT,
+  type InstallState,
+  type StepId,
+  type StepState,
+  type Steps,
+} from './setup';
+import {
   OBSERVATIONS_VERSION,
   REGIONS,
   betaFolderMove,
@@ -21,6 +34,7 @@ import {
   localeFromSavedVariables,
   sightingsFromSavedVariables,
   pvpPointsFromSavedVariables,
+  talentsUploadBody,
   type AddonLedgerEntry,
   type AddonPvpCharacter,
   type AddonSighting,
@@ -29,12 +43,14 @@ import {
   questsFromSavedVariables,
   parseLuaSavedVariables,
   refusalAdvice,
+  heldScansNote,
+  savedScanKey,
   readSavedScans,
   savedScanToUpload,
+  versionBehind,
   scanPlaceLabel,
   scansFromSavedVariables,
   type Region,
-  type SavedScan,
   savedFileGameMismatch,
 } from '@ahledger/shared';
 
@@ -126,6 +142,8 @@ interface UpdateInfo {
   downloadUrl: string;
   page: string;
   released: string;
+  /** The newest AHledger addon release, or "" when the site did not say. */
+  addonLatest?: string;
 }
 
 interface RefreshResult {
@@ -150,9 +168,10 @@ interface RefreshResult {
   pvp?: number | null;
   /** Why the PvP table was not refreshed, when it was not. */
   pvpError?: string | null;
+  realmError?: string | null;
 }
 
-const VERSION = '0.2.32';
+const VERSION = '0.2.34';
 /** Where the saved-variables file sits, written the way this system writes paths. */
 const PATH_EXAMPLE = /Macintosh|Mac OS X/.test(navigator.userAgent)
   ? '/Applications/World of Warcraft/…/WTF/Account/ACCOUNT/SavedVariables/AHledger.lua'
@@ -161,6 +180,8 @@ const TABLE_REFRESH_MS = 30 * 60_000;
 const UPLOADED_KEY = 'ahl.uploaded';
 /** The release the person chose not to be reminded of; a newer one shows again. */
 const UPDATE_DISMISSED_KEY = 'ahl.updateDismissed';
+/** The addon update notice the player closed: "<installed>><latest>". */
+const ADDON_DISMISSED_KEY = 'ahl.addonDismissed';
 const UPDATE_CHECK_MS = 24 * 3600_000;
 /** How often a copy still on the beta folder looks for the live client's file. */
 const FOLDER_CHECK_MS = 5 * 60_000;
@@ -187,6 +208,12 @@ const app = document.getElementById('app')!;
 app.innerHTML = `
   <header class="brand"><span class="mark"></span><h1>AHledger sync</h1><span class="ver">v${VERSION}</span></header>
   <div class="update" id="update" hidden></div>
+  <div class="update" id="addonNote" hidden></div>
+
+  <section class="setup" id="setupBox">
+    <h2>Setup</h2>
+    <div id="setup"></div>
+  </section>
 
   <section>
     <h2>Upload key</h2>
@@ -228,13 +255,14 @@ app.innerHTML = `
       <option value="tw">Taiwan (TW)</option>
       <option value="cn">China (CN)</option>
     </select>
-    <p class="hint">The game reports its own region with each scan, so this is only a fallback for a scan that does not say: pick where you play. Forever has US, EU, CN and KR markets; scans from the Taiwanese realms go to the KR markets.</p>
+    <p class="hint">The game reports its own region with each scan, so this is only a fallback for a scan that does not say: pick where you play. Forever has US, EU, CN, KR and TW markets.</p>
     <label class="check"><input id="auto" type="checkbox" /> Upload automatically when the file changes</label>
     <div class="actions">
       <button id="save" class="primary" type="button">Save and start</button>
       <button id="uploadNow" type="button">Upload now</button>
-      <button id="testKey" type="button" title="Sends a signed test request; nothing is uploaded">Test key</button>
+      <button id="testKey" type="button" title="Asks the server whether it accepts this key. When it does, sync starts watching the saved file">Test key</button>
     </div>
+    <div class="status" id="saveNote" hidden></div>
   </section>
 
   <section>
@@ -333,6 +361,78 @@ function setProblem(html: string): void {
 /** Whether the window was already brought back for the current key refusal. */
 let keyRefusalShown = false;
 
+/** The setup checklist at the top of the window (setup.ts says why it exists). */
+const setupEl = el<HTMLDivElement>('setup');
+const saveNoteEl = el<HTMLDivElement>('saveNote');
+let steps: Steps = initialSteps();
+setupEl.innerHTML = setupHtml(steps);
+/** The key id and the path the key and file steps describe, so a change of either is noticed. */
+let keyStepFor: string | null = null;
+let fileStepFor: string | null = null;
+/** What Detect last said was missing, while it is what the file step shows. */
+let detectAdvice: string | null = null;
+const CONTRIBUTION_OFF =
+  'Contribute scans is switched off in the addon (/ahl options), so scans stay on this machine. Switch it on there to share them.';
+
+function setStep(id: StepId, state: StepState, text: string): void {
+  steps = withStep(steps, id, state, text);
+  // The list is redrawn at every check: one the player opened stays open.
+  const wasOpen = setupEl.querySelector('details')?.open === true;
+  setupEl.innerHTML = setupHtml(steps);
+  const folded = setupEl.querySelector('details');
+  if (folded && wasOpen) folded.open = true;
+}
+
+/** The key and file steps as far as the saved settings alone can tell. */
+function reviewSettings(): void {
+  const id = settings.keyId.trim();
+  const keyProblem = settingsProblem({ ...settings, savedVariablesPath: 'x' });
+  if (!id || keyProblem) {
+    keyStepFor = null;
+    if (!id) setStep('key', 'todo', TODO_TEXT.key);
+    else setStep('key', 'fail', keyProblem!);
+  } else if (keyStepFor !== id) {
+    // Another key than the step spoke of. A refusal of this same key stays until the server
+    // takes it: saving again does not make it right.
+    keyStepFor = id;
+    setStep('key', 'ok', `Key ${id} is saved on this machine.`);
+  }
+  const path = settings.savedVariablesPath;
+  if (!path) {
+    // Advice from Detect on what is missing stays; it is the next thing to do. A message about
+    // a path that has since been removed does not.
+    if (steps.file.text !== detectAdvice) setStep('file', 'todo', TODO_TEXT.file);
+    fileStepFor = null;
+    setStep('prices', 'todo', TODO_TEXT.prices);
+  } else if (fileStepFor !== path) {
+    fileStepFor = path;
+    setStep('file', 'ok', `Using ${shortPath(path)}.`);
+  }
+}
+
+/** The file step after the saved file was read or refused: it now speaks of this path. */
+function setFileStep(state: StepState, text: string): void {
+  fileStepFor = settings.savedVariablesPath || null;
+  setStep('file', state, text);
+}
+
+/** The key step after the server answered for the saved key. */
+function setKeyStep(state: StepState, text: string): void {
+  keyStepFor = settings.keyId.trim() || null;
+  setStep('key', state, text);
+}
+
+/** The note under Save and start is about that press: a later Connect or key test removes it. */
+function hideSaveNote(): void {
+  saveNoteEl.hidden = true;
+}
+
+/** Under Save and start: what the press did, since the checklist may be scrolled out of view. */
+function showSaveNote(html: string): void {
+  saveNoteEl.innerHTML = html;
+  saveNoteEl.hidden = false;
+}
+
 function clearProblem(): void {
   keyRefusalShown = false;
   if (problem === null) return;
@@ -374,9 +474,15 @@ function saveUploaded(set: Set<string>): void {
   }
 }
 
-const scanKey = (s: SavedScan) => `${s.region}|${s.realm}|${s.faction}|${s.ts}`;
+const scanKey = savedScanKey;
 /** The last "cannot be sent yet" line logged, so it is said once and not on every check. */
 let lastUnplaced: string | null = null;
+/** The addon version the saved file was written by, and the newest release the site names. */
+let installedAddon: string | null = null;
+let latestAddon: string | null = null;
+let lastAddonNote: string | null = null;
+/** The notice the player closed this session, for when storage does not keep it. */
+let addonNoteClosed: string | null = null;
 
 function readForm(): SettingsInput {
   return {
@@ -486,7 +592,8 @@ function settingsProblem(s: {
   savedVariablesPath: string;
 }): string | null {
   const id = s.keyId.trim();
-  if (!id) return 'Enter the upload key id (ahl_ and 16 letters and digits), then save.';
+  if (!id)
+    return 'Press Connect with ahledger.com to give sync an upload key. To enter one by hand, open "Enter a key by hand" under it.';
   if (/^ahlk_/i.test(id))
     return 'That is an API key (ahlk_...), which is for the developer API. Sync needs an upload key: on ahledger.com/account, use the Upload keys card, press Create key, and paste the key id (ahl_ and 16 letters and digits) and its secret here.';
   if (!KEY_ID.test(id))
@@ -509,11 +616,23 @@ async function uploadPending(reason: string): Promise<void> {
   const problem = settingsProblem(settings);
   if (problem) {
     setStatus(`<span class="err">${escapeHtml(problem)}</span>`);
+    reviewSettings();
     return;
   }
   busy = true;
+  let fileUnread = false;
   try {
-    const text = await invoke<string>('read_scan_file', { path: settings.savedVariablesPath });
+    let text: string;
+    try {
+      text = await invoke<string>('read_scan_file', { path: settings.savedVariablesPath });
+    } catch (err) {
+      setFileStep(
+        'fail',
+        `The saved file could not be read (${String(err)}). Press Detect, then Save and start.`,
+      );
+      fileUnread = true;
+      throw err;
+    }
     forgetMarksIfIdentityChanged();
     // The ledger is the player's own record for their account page, not a contribution, so it
     // goes up whether or not scans do.
@@ -524,9 +643,16 @@ async function uploadPending(reason: string): Promise<void> {
       setStatus(
         `Watching <b>${escapeHtml(settings.savedVariablesPath)}</b><br/>Contribution is off in the addon settings (/ahl), so scans stay on this machine.`,
       );
+      setFileStep('ok', `Reading ${shortPath(settings.savedVariablesPath)}.`);
+      setStep('scan', 'ok', CONTRIBUTION_OFF);
       return;
     }
-    const { scans, unplaced } = readSavedScans(text);
+    const saved = readSavedScans(text);
+    const { scans } = saved;
+    // Read here, after the contribution switch: a player who keeps scans on this machine is
+    // not told to update for the sake of uploads.
+    installedAddon = saved.addonVersion ?? null;
+    showAddonNote();
     // Which game this file really comes from: its folder, or the build its newest scan recorded.
     // Sent under the other game, scans and item sources would land on the wrong game's markets
     // and item pages, so nothing is sent until the Game setting matches.
@@ -539,17 +665,20 @@ async function uploadPending(reason: string): Promise<void> {
     if (mismatch) {
       const message = `This file is from ${mismatch.fileGame === 'forever' ? 'WoW Forever' : 'Classic Era'}, but Game is set to ${mismatch.settingGame === 'forever' ? 'WoW Forever' : 'Classic Era'}. Change Game below, or choose the other game's SavedVariables file, then press Save and start. Nothing was uploaded.`;
       setStatus(`<span class="err">${escapeHtml(message)}</span>`);
+      setFileStep('fail', message);
       if (lastMismatch !== message) log(message, 'err');
       lastMismatch = message;
       return;
     }
     lastMismatch = null;
     if (onStaleBetaFolder()) {
+      setFileStep('fail', STALE_BETA_MESSAGE);
       setStatus(`<span class="err">${escapeHtml(STALE_BETA_MESSAGE)}</span>`);
       if (lastMismatch !== STALE_BETA_MESSAGE) log(STALE_BETA_MESSAGE, 'err');
       lastMismatch = STALE_BETA_MESSAGE;
       return;
     }
+    setFileStep('ok', `Reading ${shortPath(settings.savedVariablesPath)}.`);
     // The item source table goes first and on its own terms. Up to 0.2.10 it was sent only
     // after a new scan in the same file write, so a reload that added quests or drops but no
     // scan (every scan already uploaded) never sent them, and a key could upload for weeks
@@ -557,15 +686,14 @@ async function uploadPending(reason: string): Promise<void> {
     await uploadObservations(text, newest?.addon ?? scans[0]?.addon ?? 'unknown', newest?.build);
     await uploadSightings(text, newest?.region ?? scans[0]?.region ?? settings.region);
     await uploadPvpPoints(text);
+    await uploadTalents(text);
     const uploaded = loadUploaded();
     const pending = scans.filter((s) => !uploaded.has(scanKey(s)));
     // Scans the file holds that name no realm, with nothing that says which auction house they
     // are of (game build 1.60.1.71037 stopped naming the realm), and no newer scan sent. They
-    // are kept; addon 0.15.1 asks the player once and marks them, and the next check sends them.
-    const unplacedNote =
-      unplaced > 0
-        ? `${unplaced} scan(s) in the file cannot be sent yet. The game no longer tells addons the realm, so nothing says which auction house they are from. Update the AHledger addon to 0.15.1 or newer and log in. If it asks which kind of realm you are on, answer it with the /ahl realm line that fits, then /reload. If it does not ask, scan the auction house again and /reload.`
-        : null;
+    // are kept. What the player has to do depends on which addon saved them, so the note says
+    // each case on its own (heldScansNote).
+    const unplacedNote = heldScansNote(saved);
     if (unplacedNote && lastUnplaced !== unplacedNote) log(unplacedNote, 'err');
     lastUnplaced = unplacedNote;
     const watching = `Watching <b>${escapeHtml(settings.savedVariablesPath)}</b>`;
@@ -575,6 +703,17 @@ async function uploadPending(reason: string): Promise<void> {
           ? `${watching}<br/><span class="err">${escapeHtml(unplacedNote)}</span>`
           : `${watching}<br/>${scans.length} scan(s) in file, nothing new (${reason}).`,
       );
+      if (unplacedNote) setStep('scan', 'fail', unplacedNote);
+      else if (scans.length === 0)
+        setStep('scan', 'todo', `The saved file holds no scan yet. ${TODO_TEXT.scan}`);
+      else if (steps.scan.state === 'todo' || steps.scan.text === CONTRIBUTION_OFF)
+        setStep(
+          'scan',
+          'ok',
+          scans.length === 1
+            ? 'Nothing new to send: the scan in the saved file has been dealt with.'
+            : `Nothing new to send: all ${scans.length} scans in the saved file have been dealt with.`,
+        );
       return;
     }
     let sent = 0;
@@ -597,6 +736,12 @@ async function uploadPending(reason: string): Promise<void> {
       const when = new Date(upload.observedAt * 1000).toLocaleString();
       if (res.status === 202) {
         clearProblem();
+        setKeyStep('ok', `Connected as key ${settings.keyId}. The server accepts it.`);
+        setStep(
+          'scan',
+          'ok',
+          `Uploaded ${scanPlaceLabel(upload)} ${upload.faction}: ${upload.auctions.length.toLocaleString()} listings from ${when}.`,
+        );
         sent++;
         awaitingSince = Math.max(awaitingSince, upload.observedAt);
         uploaded.add(scanKey(scan));
@@ -621,6 +766,7 @@ async function uploadPending(reason: string): Promise<void> {
         setProblem(
           `Scan of ${escapeHtml(scanPlaceLabel(upload))} ${upload.faction} from ${when} is waiting: the server does not take scans without a realm name yet. Sync will try again by itself.`,
         );
+        setStep('scan', 'fail', 'A scan is waiting on the server. Sync will try again by itself.');
       } else if (res.status === 422) {
         // The server did not place this scan (an unknown realm, usually). That can change on
         // the server's side, so the scan is not marked done; it is tried again by Upload now,
@@ -633,6 +779,11 @@ async function uploadPending(reason: string): Promise<void> {
         setProblem(
           `Scan of ${escapeHtml(scanPlaceLabel(upload))} ${upload.faction} from ${when} not placed. ${escapeHtml(describeRefusal(res))}`,
         );
+        setStep(
+          'scan',
+          'fail',
+          `The scan of ${scanPlaceLabel(upload)} ${upload.faction} was not placed. ${describeRefusal(res)}`,
+        );
       } else if (res.status === 400) {
         // The server will never accept this exact scan; do not resend it on every file change.
         uploaded.add(scanKey(scan));
@@ -640,11 +791,17 @@ async function uploadPending(reason: string): Promise<void> {
         setProblem(
           `Scan of ${escapeHtml(scanPlaceLabel(upload))} ${upload.faction} from ${when} refused. ${escapeHtml(describeRefusal(res))}`,
         );
+        setStep(
+          'scan',
+          'fail',
+          `The scan of ${scanPlaceLabel(upload)} ${upload.faction} was refused. ${describeRefusal(res)}`,
+        );
       } else if (res.status === 401) {
         log(`upload key rejected: ${errorText(res.body)}`, 'err');
         setProblem(
           `Upload refused: ${escapeHtml(describeRefusal(res))} Press Test key after fixing it.`,
         );
+        setKeyStep('fail', `${describeRefusal(res)} Press Test key after fixing it.`);
         // Every upload stops until the player fixes the key: a window hidden in the
         // notification area comes back to say so, once until uploads work again.
         if (!keyRefusalShown) {
@@ -658,16 +815,27 @@ async function uploadPending(reason: string): Promise<void> {
           'err',
         );
         setProblem(`Upload failed. ${escapeHtml(describeRefusal(res))}`);
+        setStep('scan', 'fail', `The upload failed. ${describeRefusal(res)}`);
       }
     }
     saveUploaded(uploaded);
+    // Scans still held are said here too: up to 0.2.32 the note showed only when nothing was
+    // sent, so a file with one scan sent and one held looked as if all was well.
     setStatus(
-      `Watching <b>${escapeHtml(settings.savedVariablesPath)}</b><br/>last check ${new Date().toLocaleTimeString()} (${reason}).`,
+      `Watching <b>${escapeHtml(settings.savedVariablesPath)}</b><br/>last check ${new Date().toLocaleTimeString()} (${reason}).${unplacedNote ? `<br/><span class="err">${escapeHtml(unplacedNote)}</span>` : ''}`,
     );
+    if (unplacedNote) setStep('scan', 'fail', unplacedNote);
     if (sent > 0) scheduleAfterUpload(0);
   } catch (err) {
     log(`error: ${String(err)}`, 'err');
     setStatus(`<span class="err">${escapeHtml(String(err))}</span>`);
+    // The file step has said its own piece when the file was what failed.
+    if (!fileUnread)
+      setStep(
+        'scan',
+        'fail',
+        `Sync could not finish the upload (${String(err)}). It tries again at the next change, or press Upload now.`,
+      );
   } finally {
     busy = false;
     if (rerun) {
@@ -756,6 +924,58 @@ async function uploadPvpPoints(text: string): Promise<void> {
     }
   } catch (err) {
     log(`rank points not sent: ${String(err)}`, 'err');
+  }
+}
+
+/** Hash of the last talents sent, so unchanged talents are not sent again. */
+const TALENTS_KEY = 'ahl.talents';
+
+/**
+ * The talents the addon read on the player's own characters (addon 0.16.0): sent whole whenever
+ * they change, so the build library on the site can show what players run. No character name
+ * goes: a character is told apart by its id alone. Sent with the key; no account is needed.
+ */
+async function uploadTalents(text: string): Promise<void> {
+  // The addon's own switch: off, nothing goes, whatever it noted before.
+  if (!addonSettingOn(text, 'talents')) return;
+  let payload: string | null;
+  try {
+    payload = talentsUploadBody(text, gameSlug());
+  } catch {
+    return;
+  }
+  if (!payload) return;
+  const hash = hashOf(payload);
+  let last: string | null = null;
+  try {
+    last = localStorage.getItem(TALENTS_KEY);
+  } catch {
+    last = null;
+  }
+  if (last === hash) return;
+  const remember = () => {
+    try {
+      localStorage.setItem(TALENTS_KEY, hash);
+    } catch {
+      // a lost hash only costs one extra send
+    }
+  };
+  try {
+    const res = await signed('upload_talents', { body: payload });
+    if (res.status === 200) {
+      const parsed = JSON.parse(res.body) as { stored?: number };
+      if (parsed.stored) log(`talents: sent for ${parsed.stored} character(s)`, 'ok');
+      // Talents the site cannot place yet (the game a build ahead of it) are kept there and
+      // placed when it catches up, so nothing needs sending twice.
+      remember();
+    } else if (res.status === 400) {
+      log(`talents refused: ${errorText(res.body)}`, 'err');
+      remember();
+    } else if (res.status !== 404) {
+      log(`talents not sent (HTTP ${res.status}): ${errorText(res.body)}; will retry`, 'err');
+    }
+  } catch (err) {
+    log(`talents not sent: ${String(err)}`, 'err');
   }
 }
 
@@ -1083,6 +1303,7 @@ function forgetMarksIfIdentityChanged(): void {
       INVENTORY_KEY,
       SIGHTINGS_KEY,
       PVP_POINTS_KEY,
+      TALENTS_KEY,
       WATCH_SINCE_KEY,
     ]) {
       localStorage.removeItem(k);
@@ -1221,6 +1442,11 @@ async function refreshTables(reason: string): Promise<RefreshResult | null> {
       );
     }
     if (res.newest >= awaitingSince) awaitingSince = 0;
+    setStep(
+      'prices',
+      'ok',
+      `${res.items.toLocaleString()} prices for ${res.markets} ${res.markets === 1 ? 'market' : 'markets'} written at ${new Date().toLocaleTimeString()}. Type /reload in the game to see them.`,
+    );
     tableStatusEl.innerHTML = `${res.items.toLocaleString()} prices across ${res.markets} market(s) written to <b>${escapeHtml(res.path)}</b><br/>at ${new Date().toLocaleTimeString()} (${reason}). Type /reload in game to pick them up.`;
     log(
       `price tables updated: ${res.items.toLocaleString()} prices, ${res.markets} market(s)`,
@@ -1229,6 +1455,7 @@ async function refreshTables(reason: string): Promise<RefreshResult | null> {
     if (res.pvp) {
       log(`PvP table: ${res.pvp.toLocaleString()} ${region.toUpperCase()} players for the tooltip`);
     }
+    if (res.realmError) log(`realm table not refreshed (${res.realmError})`);
     if (res.pvpError) {
       log(
         `PvP table not refreshed (${res.pvpError})${res.pvp ? '; the last one is kept' : ''}`,
@@ -1244,6 +1471,13 @@ async function refreshTables(reason: string): Promise<RefreshResult | null> {
     return res;
   } catch (err) {
     tableStatusEl.innerHTML = `<span class="err">${escapeHtml(String(err))}</span>`;
+    // A table written earlier is still in the addon, so a later miss does not undo the step.
+    if (steps.prices.state !== 'ok')
+      setStep(
+        'prices',
+        reason === 'manual' ? 'fail' : 'todo',
+        `The price tables could not be updated just now (${String(err)}). Sync tries again within 30 minutes, or press Update price tables now.`,
+      );
     log(`price tables: ${String(err)}`, 'err');
     return null;
   } finally {
@@ -1350,6 +1584,7 @@ async function startWatching(): Promise<void> {
   } catch (err) {
     // Nothing is being watched: a window hidden at start must come back to say so. An upload
     // that fails below (no network yet at sign-in is common) does not: it is retried.
+    setFileStep('fail', `The saved file could not be watched: ${String(err)}`);
     showWindow();
     throw err;
   }
@@ -1363,15 +1598,49 @@ el<HTMLButtonElement>('refreshTables').addEventListener('click', async () => {
 });
 setInterval(() => void refreshTables('scheduled'), TABLE_REFRESH_MS);
 
-el<HTMLButtonElement>('detect').addEventListener('click', async () => {
+/** A file put in the form by Detect or Browse and not saved yet: the file step says what is next. */
+function notePickedFile(path: string, how: 'Found' | 'Picked'): void {
+  fileStepFor = null;
+  const keyReady = !settingsProblem({ ...settings, savedVariablesPath: 'x' });
+  setStep(
+    'file',
+    'todo',
+    keyReady
+      ? `${how} ${shortPath(path)}. Press Save and start to use it.`
+      : `${how} ${shortPath(path)}. Sync uses it as soon as step 1 is done.`,
+  );
+}
+
+/**
+ * Looks for the saved file and puts it in the form. With none found it asks the native side what
+ * is on disk and says the one step that is missing. True when a file was found.
+ */
+async function detect(quiet = false): Promise<boolean> {
   const found = await invoke<string[]>('detect_saved_variables');
   if (found.length === 0) {
-    log('no AHledger.lua found under the usual World of Warcraft folders; use Browse', 'err');
-    return;
+    let advice = installAdvice({ game: false, addon: false, saved: false });
+    try {
+      advice = installAdvice(await invoke<InstallState>('diagnose_install'));
+    } catch {
+      // the plain advice stands
+    }
+    log(advice, quiet ? '' : 'err');
+    // The saved path, if there is one, still works: Detect only looks in the usual folders.
+    if (!settings.savedVariablesPath) {
+      detectAdvice = advice;
+      setStep('file', quiet ? 'todo' : 'fail', advice);
+    }
+    return false;
   }
   pathInput.value = found[0]!;
-  if (found.length > 1) log(`found ${found.length} candidates, using the first: ${found[0]}`);
+  if (found.length > 1) log(`found ${found.length} candidates, using the newest: ${found[0]}`);
   else log(`found ${found[0]}`);
+  if (found[0] !== settings.savedVariablesPath) notePickedFile(found[0]!, 'Found');
+  return true;
+}
+
+el<HTMLButtonElement>('detect').addEventListener('click', () => {
+  void detect().catch((err) => log(`detect failed: ${String(err)}`, 'err'));
 });
 
 el<HTMLButtonElement>('browse').addEventListener('click', async () => {
@@ -1381,7 +1650,10 @@ el<HTMLButtonElement>('browse').addEventListener('click', async () => {
     title: 'Select AHledger.lua',
     filters: [{ name: 'SavedVariables', extensions: ['lua'] }],
   });
-  if (typeof picked === 'string') pathInput.value = picked;
+  if (typeof picked === 'string') {
+    pathInput.value = picked;
+    if (picked !== settings.savedVariablesPath) notePickedFile(picked, 'Picked');
+  }
 });
 
 async function save(): Promise<boolean> {
@@ -1393,6 +1665,7 @@ async function save(): Promise<boolean> {
       log(`settings saved, but: ${problem}`, 'err');
       setStatus(`<span class="err">${escapeHtml(problem)}</span>`);
     } else log('settings saved');
+    reviewSettings();
     return true;
   } catch (err) {
     log(`could not save settings: ${String(err)}`, 'err');
@@ -1401,13 +1674,35 @@ async function save(): Promise<boolean> {
 }
 
 el<HTMLButtonElement>('save').addEventListener('click', async () => {
-  if (!(await save())) return;
+  const at = (): string => new Date().toLocaleTimeString();
+  if (!(await save())) {
+    showSaveNote('<span class="err">The settings could not be saved. See Status below.</span>');
+    return;
+  }
+  const problem = settingsProblem(settings);
+  if (problem) {
+    showSaveNote(
+      `<span class="err">Saved at ${at()}, but not started: ${escapeHtml(problem)}</span>`,
+    );
+    el<HTMLElement>('setupBox').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    return;
+  }
+  showSaveNote(`Saved at ${at()}. Starting...`);
   try {
     await startWatching();
+    showSaveNote(
+      setupSummary(steps).failed
+        ? `<span class="err">Saved at ${at()}, but something needs fixing.</span> The Setup list at the top says what.`
+        : `<span class="ok">Saved and running since ${at()}.</span> The Setup list at the top shows each step.`,
+    );
   } catch (err) {
     log(`could not watch the file: ${String(err)}`, 'err');
     setStatus(`<span class="err">${escapeHtml(String(err))}</span>`);
+    showSaveNote(
+      `<span class="err">Saved at ${at()}, but not started: ${escapeHtml(String(err))}</span>`,
+    );
   }
+  el<HTMLElement>('setupBox').scrollIntoView({ behavior: 'smooth', block: 'start' });
 });
 
 // Save first: the native side uploads with the stored settings, not the form.
@@ -1436,11 +1731,26 @@ el<HTMLButtonElement>('testKey').addEventListener('click', async () => {
       setStatus(
         `<span class="ok">Key accepted${escapeHtml(label)}. Clock within ${skew}s of the server.</span> Uploads from this machine will be taken.`,
       );
+      setKeyStep('ok', `Connected as key ${settings.keyId}${label}. The server accepts it.`);
+      hideSaveNote();
+      // Up to 0.2.33 only Save and start began watching: a player who pasted a key and
+      // pressed Test key saw it accepted and then nothing happened.
+      try {
+        await startWatching();
+      } catch (err) {
+        log(`could not watch the file: ${String(err)}`, 'err');
+      }
     } else {
       log(`key test refused (HTTP ${res.status}): ${errorText(res.body)}`, 'err');
       setProblem(`Key test refused. ${escapeHtml(describeRefusal(res))}`);
+      setKeyStep('fail', `The server refused the key. ${describeRefusal(res)}`);
     }
   } catch (err) {
+    setStep(
+      'key',
+      'fail',
+      `The key could not be tested: ${String(err)}. Check the internet connection and press Test key again.`,
+    );
     log(`key test failed: ${String(err)}`, 'err');
     setProblem(
       `Key test failed: ${escapeHtml(String(err))}. Check the internet connection and try again.`,
@@ -1489,6 +1799,10 @@ connectButton.addEventListener('click', async () => {
           secretInput.value = '';
           secretInput.placeholder = '(stored; leave blank to keep)';
           log(`connected: upload key ${r.keyId ?? ''} received from ahledger.com`, 'ok');
+          setStep('key', 'ok', `Connected as key ${r.keyId ?? fresh.keyId}.`);
+          // The file is looked for here, so approving the code is the last thing to do by hand.
+          hideSaveNote();
+          if (!pathInput.value.trim()) await detect(true).catch(() => false);
           const saved = await save();
           if (saved && !settingsProblem(settings)) {
             showConnect(
@@ -1497,7 +1811,7 @@ connectButton.addEventListener('click', async () => {
             await startWatching();
           } else {
             showConnect(
-              `<span class="ok">Connected as key ${escapeHtml(r.keyId ?? '')}.</span> Choose the SavedVariables file below with Detect, then press Save and start.`,
+              `<span class="ok">Connected as key ${escapeHtml(r.keyId ?? '')}.</span> The Setup list at the top says what is left to do.`,
             );
           }
           return;
@@ -1565,6 +1879,53 @@ void listen<string>('scan-file-changed', () => {
 });
 
 /**
+ * Says when the addon in the game folder is older than the newest release. The installed
+ * version is read from the saved file, the newest from the site's version document; with
+ * either unknown nothing is said. An out-of-date addon is the usual reason scans stop arriving
+ * after a game update, and nothing in the game tells the player.
+ */
+function showAddonNote(): void {
+  const box = el<HTMLDivElement>('addonNote');
+  const installed = installedAddon;
+  const latest = latestAddon;
+  if (!installed || !latest || !versionBehind(installed, latest)) {
+    box.hidden = true;
+    lastAddonNote = null;
+    return;
+  }
+  const key = `${installed}>${latest}`;
+  let dismissed: string | null = null;
+  try {
+    dismissed = localStorage.getItem(ADDON_DISMISSED_KEY);
+  } catch {
+    dismissed = null;
+  }
+  if (dismissed === key || addonNoteClosed === key) {
+    box.hidden = true;
+    return;
+  }
+  if (lastAddonNote === key && !box.hidden) return;
+  lastAddonNote = key;
+  box.innerHTML = `<span><b>AHledger addon ${escapeHtml(latest)}</b> is out; the game has ${escapeHtml(installed)}. Update it in the CurseForge or Wago app, then log in again or type /reload. An older addon can save scans that cannot be sent.</span><span class="actions"><button type="button" id="addonOpen">Addon page</button><button type="button" id="addonLater">Later</button></span>`;
+  box.hidden = false;
+  el<HTMLButtonElement>('addonOpen').addEventListener('click', () => {
+    void invoke('open_site_url', { url: 'https://ahledger.com/addon' }).catch((err) =>
+      log(`could not open the browser: ${String(err)}. Go to https://ahledger.com/addon`, 'err'),
+    );
+  });
+  el<HTMLButtonElement>('addonLater').addEventListener('click', () => {
+    box.hidden = true;
+    addonNoteClosed = key;
+    try {
+      localStorage.setItem(ADDON_DISMISSED_KEY, key);
+    } catch {
+      // then it shows again next start, which is fine
+    }
+  });
+  log(`AHledger addon ${latest} is out; the game has ${installed}`);
+}
+
+/**
  * Once a day, ask the site which release is current and offer it when it is newer than this
  * build. A release then announces itself to everyone running sync; nobody has to be emailed.
  */
@@ -1572,6 +1933,8 @@ async function checkForUpdate(): Promise<void> {
   const box = el<HTMLDivElement>('update');
   try {
     const info = await invoke<UpdateInfo>('check_for_update');
+    latestAddon = info.addonLatest || null;
+    showAddonNote();
     if (!info.newer) {
       box.hidden = true;
       return;
@@ -1622,6 +1985,16 @@ function showWindow(): void {
     settings = await invoke<Settings>('get_settings');
     fillForm(settings);
     showStartupNotice(settings);
+    reviewSettings();
+    // A first run with no file chosen: look for it, so a player who installed the addon first
+    // sees it found. It is saved only once the rest of the settings are in order.
+    if (!settings.savedVariablesPath) {
+      const found = await detect(true).catch(() => false);
+      if (found && !settingsProblem({ ...settings, savedVariablesPath: pathInput.value })) {
+        await save();
+        showWindow();
+      }
+    }
     const problem = settingsProblem(settings);
     if (!problem) await startWatching();
     else {

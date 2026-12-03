@@ -221,3 +221,76 @@ ul.log li time {
 #manualKey[open] summary {
   margin-bottom: 8px;
 }
+
+/* The setup checklist: every step at once, with the one thing to do for each not done. */
+section.setup {
+  border-top-color: var(--orange);
+}
+.setup .headline {
+  margin: 0 0 10px;
+  font-weight: 600;
+  color: var(--text);
+}
+.setup .headline.ok {
+  color: var(--green);
+}
+.setup .headline.err {
+  color: var(--red);
+}
+ol.steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 10px;
+}
+.step {
+  display: grid;
+  grid-template-columns: 18px 1fr;
+  gap: 10px;
+  align-items: start;
+}
+.step .mark {
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  border-radius: 50%;
+  border: 2px solid var(--muted);
+}
+.step.ok .mark {
+  border-color: var(--green);
+  background: var(--green);
+}
+.step.fail .mark {
+  border-color: var(--red);
+  background: var(--red);
+  border-radius: 2px;
+}
+.step b {
+  display: block;
+  font-weight: 600;
+  color: var(--text);
+}
+.step .what {
+  display: block;
+  color: var(--text-2);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.step.ok .what {
+  color: var(--text-2);
+}
+.step.fail .what {
+  color: var(--text);
+}
+#saveNote {
+  margin-top: 10px;
+}
+.setup details.done summary {
+  cursor: pointer;
+  color: var(--text-2);
+  font-size: 13px;
+}
+.setup details.done ol.steps {
+  margin-top: 10px;
+}

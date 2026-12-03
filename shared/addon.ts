@@ -13,6 +13,7 @@
  */
 import type { BlizzardClassicAuction } from './auctions';
 import { marketRegionFor, type Region, type Ruleset } from './markets';
+import { REALM_BY, type RealmBy } from './realmServers';
 
 export const UPLOAD_VERSION = 1;
 export const ADDON_UPLOAD_QUEUE = 'addon-upload';
@@ -88,6 +89,8 @@ export interface UploadScan {
   rulesetSource?: 'scan' | 'pinned';
   /** The server number from the character's GUID (addon 0.15.1), kept with the raw scan. */
   server?: number;
+  /** Where a realm name the game did not give came from; see REALM_BY. */
+  realmBy?: RealmBy;
   faction: UploadFaction;
   /** Server time of the scan, unix seconds. */
   observedAt: number;
@@ -115,6 +118,8 @@ export interface AddonUploadJob {
   /** What said that ruleset, and the GUID server number, as the upload gave them. */
   rulesetSource?: 'scan' | 'pinned';
   server?: number;
+  /** Where a realm name the game did not give came from; see REALM_BY. */
+  realmBy?: RealmBy;
   addon: string;
   build: string | null;
   /** SHA-256 of the raw request body; doubles as the scan's payload hash. */
@@ -158,7 +163,8 @@ export const UPLOAD_PRIORITY_MAX = 2_097_151;
  *     minute, up to a day), so the newest of a burst of saved scans lands first and the older
  *     ones can then be merged into it (see the worker's supersede rule).
  * Jobs with equal priority keep their arrival order. The priority is fixed at arrival; the worker
- * promotes any upload that has waited half an hour (promoteStaleUploads), so none starves.
+ * promotes any upload that has waited half an hour (promoteStaleUploads) to the end of band 1,
+ * so a backlog does not hold up the newest scan of any market.
  */
 export function uploadPriority(
   observedAtSec: number,
@@ -300,6 +306,8 @@ export interface SavedScan {
   rulesetSource?: 'scan' | 'pinned';
   /** The server number from the character's GUID (addon 0.15.1). */
   server?: number;
+  /** Where a realm name the game did not give came from (addon 0.15.1); see REALM_BY. */
+  realmBy?: RealmBy;
   faction: string;
   region: string;
   /** Unix seconds (GetServerTime). */
@@ -749,8 +757,8 @@ function pinnedRuleset(
   const m = market?.match(/^forever\/([a-z]+)\/([a-z]+)\/([a-z]+)$/);
   if (!m) return undefined;
   const scanRegion = REGION_ALIASES[region.toLowerCase()];
-  // The Taiwanese realms share the Korean houses, and the addon pins them as "kr".
-  const marketRegion = scanRegion === 'tw' ? 'kr' : scanRegion;
+  // Taiwan and Korea are separate houses; addons up to 0.15.1 pinned and tagged Taiwan as "kr".
+  const marketRegion = scanRegion;
   if (m[2] !== faction.toLowerCase() || !marketRegion || m[3] !== marketRegion) return undefined;
   return scanRuleset(m[1]);
 }
@@ -758,6 +766,20 @@ function pinnedRuleset(
 /** What a saved file holds: the scans that can be placed, and how many cannot. */
 export interface SavedScans {
   scans: SavedScan[];
+  /**
+   * The unplaced scans by what they wait for. `needAddon`: saved by an addon older than 0.15.1,
+   * with no server number, so nothing will ever say where they are from; the addon must be
+   * updated and the auction house scanned again. `needAnswer`: saved by 0.15.1 or newer, which
+   * asks the player which kind of realm the character is on; they are sent once it is answered.
+   * The two add up to `unplaced`.
+   */
+  needAddon: number;
+  needAnswer: number;
+  /**
+   * The addon version that wrote the file: AHledgerDB.addon (0.15.2 and newer), else the
+   * version the newest scan carries. Undefined when the file says neither.
+   */
+  addonVersion?: string;
   /**
    * Scans with no realm name and nothing that says which auction house they are of, newer than
    * every scan of their faction and region that could be placed. They stay in the file; the player answers /ahl realm in
@@ -778,11 +800,14 @@ export interface SavedScans {
 export function readSavedScans(src: string): SavedScans {
   const root = parseLuaSavedVariables(src);
   const db = root['AHledgerDB'];
-  if (!db || typeof db !== 'object' || Array.isArray(db)) return { scans: [], unplaced: 0 };
+  const none: SavedScans = { scans: [], unplaced: 0, needAddon: 0, needAnswer: 0 };
+  if (!db || typeof db !== 'object' || Array.isArray(db)) return none;
+  const wrote = plainVersion(str(db['addon']));
   const scans = db['scans'];
-  if (!Array.isArray(scans)) return { scans: [], unplaced: 0 };
+  if (!Array.isArray(scans)) return wrote ? { ...none, addonVersion: wrote } : none;
   const out: SavedScan[] = [];
-  const unplacedAt: Array<{ ts: number; where: string }> = [];
+  const unplacedAt: Array<{ ts: number; where: string; answer: boolean }> = [];
+  let newest: { ts: number; addon: string } | undefined;
   const whereOf = (faction: string, region: string) =>
     `${faction.toLowerCase()}|${region.toLowerCase()}`;
   for (const s of scans) {
@@ -809,6 +834,13 @@ export function readSavedScans(src: string): SavedScans {
     };
     const server = s['server'];
     if (typeof server === 'number' && Number.isInteger(server) && server > 0) scan.server = server;
+    const by = plainVersion(scan.addon);
+    if (by && (!newest || ts > newest.ts)) newest = { ts, addon: by };
+    // Where a name the game did not give came from; only a named scan has one.
+    const realmBy = str(s['realmBy']);
+    if (realm && realmBy && (REALM_BY as readonly string[]).includes(realmBy)) {
+      scan.realmBy = realmBy as RealmBy;
+    }
     if (!realm) {
       const own = scanRuleset(s['ruleset']);
       // A scan with a server number is from addon 0.15.1, which asks the player; the pin is
@@ -817,7 +849,11 @@ export function readSavedScans(src: string): SavedScans {
         own || scan.server !== undefined ? undefined : pinnedRuleset(db, faction, region);
       const ruleset = own ?? pinned;
       if (!ruleset) {
-        unplacedAt.push({ ts, where: whereOf(faction, region) });
+        // 0.15.1 and newer ask the player. The server number says so, and so does the version
+        // for the rare scan saved before the client had named the character.
+        const asks =
+          scan.server !== undefined || (by !== undefined && !versionBehind(by, '0.15.1'));
+        unplacedAt.push({ ts, where: whereOf(faction, region), answer: asks });
         continue;
       }
       scan.ruleset = ruleset;
@@ -831,10 +867,71 @@ export function readSavedScans(src: string): SavedScans {
     const where = whereOf(s.faction, s.region);
     newestPlaced.set(where, Math.max(newestPlaced.get(where) ?? 0, s.ts));
   }
+  const waiting = unplacedAt.filter((u) => u.ts > (newestPlaced.get(u.where) ?? 0));
+  const needAnswer = waiting.filter((u) => u.answer).length;
+  const addonVersion = wrote ?? newest?.addon;
   return {
     scans: out,
-    unplaced: unplacedAt.filter((u) => u.ts > (newestPlaced.get(u.where) ?? 0)).length,
+    unplaced: waiting.length,
+    needAddon: waiting.length - needAnswer,
+    needAnswer,
+    ...(addonVersion ? { addonVersion } : {}),
   };
+}
+
+/**
+ * What marks a saved scan as sent in sync's list of sent scans. A scan with no realm name is
+ * placed by the realm type it carries, and that can be put right after the scan went out (the
+ * player corrects /ahl realm, or the addon learns the realm from the site): the same scan under
+ * another realm type is another upload, for another auction house, so the realm type is part of
+ * the mark (sync 0.2.33). Only when the scan itself carries it: a realm type read from the
+ * pinned market changes whenever the player looks at another market's prices, and that must
+ * not send old scans again. A named scan is marked as it always was. Pure.
+ */
+export function savedScanKey(s: SavedScan): string {
+  const base = `${s.region}|${s.realm}|${s.faction}|${s.ts}`;
+  return s.realm === '' && s.ruleset && s.rulesetSource === 'scan' ? `${base}|${s.ruleset}` : base;
+}
+
+/** A dotted version of digits ("0.15.2"), or undefined for anything else. */
+function plainVersion(v: string | undefined): string | undefined {
+  return v !== undefined && /^\d{1,4}(\.\d{1,4}){1,3}$/.test(v) ? v : undefined;
+}
+
+/**
+ * True when `installed` is an older version than `latest`. Both must be dotted digits; anything
+ * else is never "behind", so a malformed value cannot tell a player to update. Pure.
+ */
+export function versionBehind(installed: string | undefined, latest: string | undefined): boolean {
+  const a = plainVersion(installed);
+  const b = plainVersion(latest);
+  if (!a || !b) return false;
+  const x = a.split('.').map(Number);
+  const y = b.split('.').map(Number);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    const d = (x[i] ?? 0) - (y[i] ?? 0);
+    if (d !== 0) return d < 0;
+  }
+  return false;
+}
+
+/**
+ * What sync tells a player whose file holds scans it cannot send, or null when there are none.
+ * The two cases need different things from the player, so each is said on its own. Pure.
+ */
+export function heldScansNote(held: { needAddon: number; needAnswer: number }): string | null {
+  const parts: string[] = [];
+  if (held.needAnswer > 0) {
+    parts.push(
+      `${held.needAnswer} scan(s) are waiting for an answer in the game. The game no longer tells addons the realm, so the AHledger addon asks which kind of realm the character is on. Log in on the character that scanned and pick it in the box the addon opens (addon 0.15.2 or newer), or type the one that fits: /ahl realm normal (a PvE realm), /ahl realm pvp, /ahl realm rp, /ahl realm rppvp or /ahl realm hardcore. Then type /reload. The scans are sent once it is answered.`,
+    );
+  }
+  if (held.needAddon > 0) {
+    parts.push(
+      `${held.needAddon} scan(s) in the file cannot be sent. An older AHledger addon saved them, and since the game stopped naming the realm nothing says which auction house they are from. Update the addon to 0.15.2 or newer, log in, scan the auction house again and type /reload.`,
+    );
+  }
+  return parts.length ? parts.join(' ') : null;
 }
 
 /** The scans in a saved file that can be placed on a market (see readSavedScans). */
@@ -877,6 +974,7 @@ export function savedScanToUpload(
       ? { ruleset: scan.ruleset, rulesetSource: scan.rulesetSource ?? 'scan' }
       : {}),
     ...(scan.server !== undefined ? { server: scan.server } : {}),
+    ...(scan.realm !== '' && scan.realmBy ? { realmBy: scan.realmBy } : {}),
     faction,
     observedAt: Math.floor(scan.ts),
     full: scan.full ?? true,
