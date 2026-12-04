@@ -37,7 +37,10 @@ exists.
 - **Opens web pages** only on ahledger.com (the download page, and the Connect approval page),
   through a strict address check.
 - **Installs for the current user only** and needs no administrator rights on Windows; on macOS
-  it is a disk image you drag to Applications. The Mac build is ad-hoc signed, not signed with an
+  it is a disk image you drag to Applications. From 0.2.35 the Windows installer on the download
+  page and on this repository's releases is code-signed, with the app and uninstaller inside it;
+  the download page names the verified publisher Windows shows. A build you make from this
+  source is not signed. The Mac build is ad-hoc signed, not signed with an
   Apple Developer ID, so macOS asks you to approve it once under Privacy & Security. It checks
   `https://ahledger.com/api/sync/version` at start and once a day to say when a new version is
   out; it does not update itself.
