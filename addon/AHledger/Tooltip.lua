@@ -27,7 +27,8 @@ end
 -- The header's right side: when the prices were scanned, and by whom when it was the player
 -- (0.13.1: "scanned 2 h ago" read as the age of the house, "2 h old" as something broken).
 local function ageText(ctx)
-  if ctx.ageText then return GREY .. ctx.ageText .. R end
+  -- Grey while the prices are under a day old, amber from a day, red from three (0.16.2).
+  if ctx.ageText then return NS.PriceAgeColour(ctx.ageSeconds) .. ctx.ageText .. R end
   local s = ctx.age
   if not s then return "" end
   local when
@@ -35,7 +36,7 @@ local function ageText(ctx)
   elseif s < 3600 then when = string.format("%d min ago", math.floor(s / 60))
   elseif s < 86400 then when = string.format("%d h ago", math.floor(s / 3600))
   else when = string.format("%d d ago", math.floor(s / 86400)) end
-  return GREY .. (ctx.ownScan and "your scan " or "scanned ") .. when .. R
+  return NS.PriceAgeColour(s) .. (ctx.ownScan and "your scan " or "scanned ") .. when .. R
 end
 
 -- The compact block (option tooltipCompact): the market and the numbers on one line, then the
@@ -110,6 +111,10 @@ local function compactBlock(ctx)
   local cheaper = cheaperLine(ctx)
   if cheaper then out[#out + 1] = { "line", cheaper } end
   if ctx.setting("tooltipBags") and ctx.owned then out[#out + 1] = { "line", GREY .. ctx.owned .. R } end
+  -- The short block leaves the age out while prices are fresh. From a day old it says so
+  -- (0.16.2): "scanned 3 d ago", or the starting prices by name.
+  local old = ctx.ageSeconds or ctx.age
+  if (row or ctx.hasTable) and old and old >= NS.SEED_OLD then out[#out + 1] = { "line", ageText(ctx) } end
   if ctx.shiftHint then out[#out + 1] = { "line", GREY .. "Hold Shift for the full block" .. R } end
   return out
 end
@@ -155,10 +160,13 @@ end
 --   Steady: ~2 a day, 2 days of stock
 --   Vendor pays 55s 68c   Disenchant ~70s 83c
 function NS.TooltipBlock(ctx)
-  if ctx.seedDate then
-    -- A seed table says what it is instead of how old it is: "Oct 1 snapshot".
+  if ctx.seed or ctx.seedDate then
+    -- The starting prices say what they are: "starting prices from Oct 1", and from a day on
+    -- "starting prices, 5 days old".
+    ctx.seed = true
     ctx.age = nil
-    ctx.ageText = ctx.seedDate .. " snapshot"
+    ctx.ageText = NS.StartingShort(ctx.seedDate, ctx.seedAge)
+    ctx.ageSeconds = ctx.seedAge
   end
   if ctx.compact then return compactBlock(ctx) end
   local out = {}
@@ -198,7 +206,7 @@ function NS.TooltipBlock(ctx)
     if pace then
       out[#out + 1] = { "line", NS.PaceColour(pace.tier) .. NS.PaceText(pace) .. R }
     elseif ctx.paceMissing and ctx.setting("tooltipPace") then
-      out[#out + 1] = { "line", GREY .. NS.PaceMissingText(ctx.seedDate ~= nil) .. R }
+      out[#out + 1] = { "line", GREY .. NS.PaceMissingText(ctx.seed == true) .. R }
     end
   elseif ctx.hasTable then
     out[#out + 1] = { "double", "|cffff9d2f" .. label .. "|r", ageText(ctx) }
@@ -270,7 +278,10 @@ local function addLines(tooltip, itemID, link)
     vendorSells = NS.VendorPrice and (NS.VendorPrice(itemID)) or nil,
     compact = compact, craft = craft, markets = markets,
     shiftHint = compact and NS.Setting("tooltipShiftMore") and not NS.Setting("tooltipCompact") and true or false,
+    -- On the starting prices: their date and age, read from the table already in hand.
+    seed = (t and t.seed and not own) and true or false,
     seedDate = (t and t.seed and not own) and NS.TableDate(market) or nil,
+    seedAge = (t and t.seed and not own and (t.updated or 0) > 0) and math.max(0, NS.Now() - t.updated) or nil,
     -- The table NS.Price already found, so a hover looks it up once (NS.MarketPaced, inlined).
     paceMissing = t ~= nil and (t.paced or 0) == 0,
   })) do

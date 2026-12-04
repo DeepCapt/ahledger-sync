@@ -97,8 +97,8 @@ end
 local function sendText()
   if not NS.Setting("contribute") then return "Contribute scans is off, so your scans stay on this PC." end
   local market = NS.Market()
-  if NS.TableIsSeed and NS.TableIsSeed(market) and not (NS.Contribution and NS.Contribution()) then
-    return "AHledger sync has not run on this PC yet, so your scans stay here until it does (ahledger.com/download)."
+  if NS.TableIsSeed and NS.TableIsSeed(market) and not (NS.Contribution and NS.Contribution()) and not (NS.SyncSeen and NS.SyncSeen()) then
+    return "There is no sign of AHledger sync in this game folder yet. If it is running it sends your scans as before; if not, they stay here until it does (ahledger.com/download)."
   end
   return "AHledger sync sends your scans as before."
 end

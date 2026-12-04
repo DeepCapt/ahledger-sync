@@ -136,10 +136,13 @@ function NS.PaceSuffix(row)
 end
 
 -- The same numbers as lines on a tooltip: the minimap button and the bar's AH mark. seedShown
--- when the caller already put the snapshot note at the top.
+-- when the caller already put the starting prices note at the top.
 function NS.DashboardLines(tt, s, seedShown)
   s = s or NS.BarStats()
-  if not seedShown and NS.TableIsSeed and NS.TableIsSeed() then tt:AddLine(NS.SeedNote(), 1, 0.82, 0.25, true) end
+  -- As on the minimap button: not while the player's own scan prices the market.
+  if not seedShown and NS.TableIsSeed and NS.TableIsSeed() and not (NS.OwnScanInUse and NS.OwnScanInUse()) then
+    tt:AddLine(NS.SeedNote(), 1, 0.82, 0.25, true)
+  end
   if s.bags then
     tt:AddLine(string.format("Bag value: %s at median, %s at the vendor", NS.Gold(s.bags), NS.Gold(s.bagVendor or 0)), 1, 1, 1)
   end
@@ -315,7 +318,11 @@ local function ensureBar()
     local s = bar.stats or NS.BarStats()
     tt:AddLine("Watchlist alerts", 1, 1, 1)
     if NS.AlertsPaused() then
-      tt:AddLine("Paused while prices come from the snapshot that ships with the addon. AHledger sync brings live prices: ahledger.com/download", 0.7, 0.7, 0.72, true)
+      -- A scan prices the house the character is at, so a pinned market is not offered one.
+      -- Nor is another client than Forever told of a sync that brings it none.
+      local scan = NS.Market() == NS.ClientMarket() and " or your own scan" or ""
+      local how = NS.IsForeverClient() and (" Live prices come from AHledger sync (ahledger.com/download)" .. scan .. ".") or ""
+      tt:AddLine("Paused while prices are the starting prices that ship with the addon." .. how, 0.7, 0.7, 0.72, true)
     elseif #s.alerts == 0 then
       tt:AddLine("None of your thresholds are met right now.", 0.7, 0.7, 0.72, true)
     else

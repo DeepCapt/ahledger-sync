@@ -17,7 +17,7 @@
 ]]
 
 local ADDON_NAME, NS = ...
-NS.VERSION = "0.16.1"
+NS.VERSION = "0.16.2"
 
 local MAX_SCANS_PER_MARKET = 3 -- newest scans kept per realm+faction (about 1 MB each at 50k listings)
 local MAX_SCANS_TOTAL = 12 -- hard ceiling on the SavedVariables file across every realm and faction
@@ -1513,13 +1513,23 @@ local STALE_TABLE = 6 * 3600 -- seconds; past this the market counts as unscanne
 local nudgedMarkets = {} -- markets already nudged this session
 
 -- The line for a market whose prices are missing or old, or nil. Pure, for the harness: `age`
--- is the table's age in seconds, nil when there is no live table (none, or the shipped snapshot).
-function NS.ScanNudgeText(market, age)
+-- is the table's age in seconds, nil when there is no live table (none, or the starting prices).
+function NS.ScanNudgeText(market, age, own)
   local label = NS.MarketLabel(market)
+  -- 0.16.2: prices that are the player's own business to refresh. `own` is the starting
+  -- prices' label, or true for a table sync stopped renewing or one that was pasted: other
+  -- players may well have scanned the house since, so "nobody has scanned" would be false.
+  if type(own) == "string" then
+    return string.format("%s is on %s. Scan now and your tooltips use your scan straight away.", label, own)
+  end
   if age == nil then
     return string.format("%s has no scan since launch yet. Scan now and your prices are the ones everyone sees.", label)
   end
   if age < STALE_TABLE then return nil end
+  if own then
+    local old = age >= 2 * 86400 and string.format("%d days", math.floor(age / 86400)) or string.format("%d hours", math.floor(age / 3600))
+    return string.format("Your prices for %s are %s old. Scan now and your tooltips use your scan straight away.", label, old)
+  end
   return string.format("Nobody has scanned %s in %d hours. Scan now and your prices are the ones everyone sees.", label, math.floor(age / 3600))
 end
 
@@ -1529,12 +1539,29 @@ function NS.ScanNudge(market)
   if not NS.Setting("scanNudge") or nudgedMarkets[market] then return nil end
   if not NS.TableFor then return nil end -- Prices.lua not loaded: nothing to judge
   local t = NS.TableFor(market)
-  local age = nil
-  if t and not (NS.TableIsSeed and NS.TableIsSeed(market)) then
+  local age, own = nil, nil
+  local forever = not NS.IsForeverClient or NS.IsForeverClient()
+  -- A scan prices the house the character is at, never a market pinned elsewhere.
+  local here = market == NS.ClientMarket()
+  if t and t.seed then
+    if not forever or not here then return nil end
+    if NS.OwnScanInUse(market) then
+      -- Their scan prices the market: its age is what matters, and under six hours nothing does.
+      age = NS.TableAge(market)
+      if age == nil then return nil end
+      own = true
+    else
+      own = NS.SeedLabel(market)
+    end
+  elseif t then
     age = NS.TableAge and NS.TableAge(market) or nil
     if age == nil then return nil end -- a table with no date is not one to call stale
+    if forever and (t.imported or (NS.SyncStaleAge and NS.SyncStaleAge())) then
+      if not here then return nil end
+      own = true
+    end
   end
-  local line = NS.ScanNudgeText(market, age)
+  local line = NS.ScanNudgeText(market, age, own)
   if not line then return nil end
   nudgedMarkets[market] = true
   print_(line)
@@ -1677,15 +1704,8 @@ function NS.Status()
   print_("options changed from default: " .. (#changed > 0 and table.concat(changed, ", ") or "none"))
   print_(NS.DiagLine())
   local t = NS.TableFor(market)
-  if t then
-    if t.seed then
-      print_(string.format("price table: %d items, the %s snapshot shipped with the addon; install AHledger sync from ahledger.com/download for live prices", t.count or 0, NS.TableDate(market) or "release"))
-    else
-      print_(string.format("price table: %d items, newest scan in it %d min ago", t.count or 0, math.floor(math.max(0, now() - (t.updated or now())) / 60)))
-    end
-  else
-    print_("no price table for this market yet: run AHledger sync, or paste one with /ahl import")
-  end
+  -- Where the prices come from, and whether sync has written to this game folder (0.16.2).
+  for _, l in ipairs(NS.PriceSourceLines(market)) do print_(l) end
   if NS.OwnScanInUse and NS.OwnScanInUse(market) then
     print_(string.format("lowest prices, medians and listed counts come from your scan %s until a newer price table loads", NS.UI.AgoText(NS.TableAge(market) or 0)))
   end
@@ -1855,17 +1875,12 @@ AHledger:SetScript("OnEvent", function(_, event, arg1)
     end
   elseif event == "PLAYER_LOGIN" then
     local market = NS.Market()
-    if NS.TableIsSeed and NS.TableIsSeed(market) then
-      print_(string.format("v%s loaded. %s. /ahl for options.", NS.VERSION, NS.SeedNote(market)))
-    elseif NS.TableFor and NS.TableFor(market) then
-      -- The scan the prices are about to take up (below) is the one to name, if there is one.
-      local mine = NS.LatestLocalScan and NS.LatestLocalScan()
-      local t = NS.TableFor(market)
-      local text = NS.PricesAgeText(market) or "no scan yet"
-      if mine and mine.ts and market == NS.ClientMarket() and (t.seed or (t.updated or 0) < mine.ts) then
-        text = "your scan " .. NS.UI.AgoText(math.max(0, now() - mine.ts))
-      end
-      print_(string.format("v%s loaded. Prices for %s: %s. /ahl for options.", NS.VERSION, NS.MarketLabel(market), text))
+    if NS.NoteSync then NS.NoteSync() end
+    local prices = NS.LoginPrices and NS.LoginPrices(market, NS.LatestLocalScan and NS.LatestLocalScan())
+    if prices then
+      -- What the prices are, whose scan they are about to take up, and once a week what to do
+      -- about old ones (0.16.2).
+      print_(string.format("v%s loaded. %s /ahl for options.", NS.VERSION, prices))
     else
       print_(string.format("v%s loaded. No price table for %s yet: run AHledger sync, or paste one with /ahl import. /ahl for options.", NS.VERSION, NS.MarketLabel(market)))
     end

@@ -25,24 +25,51 @@ end
 -- Header pieces
 -- ---------------------------------------------------------------------------------------------
 
+-- The notice above the window while the prices need the player to do something (0.16.2): old
+-- starting prices, or prices sync stopped bringing. It sits outside the frame, so nothing
+-- inside moves, and it follows the window when dragged. Its close button puts it away for a
+-- week (NS.CloseNotice); the header, its hover and /ahl status still say it.
+local function refreshBanner(market)
+  local banner = window.banner
+  if not banner then return end
+  local text, colour, key = NS.PriceNotice(market)
+  if not text or NS.NoticeClosed(key) then
+    banner:Hide()
+    return
+  end
+  banner.key = key
+  banner.text:SetText(colour .. text .. UI.R)
+  -- Shown before it is measured: a hidden text may not have its wrapped height yet.
+  banner:Show()
+  local h = banner.text:GetStringHeight()
+  banner:SetHeight((type(h) == "number" and h > 0 and h or 36) + 22)
+end
+
 local function refreshHeader()
   local market = NS.Market()
   local pinned = (NS.Setting("market") or "") ~= ""
   window.marketButton:SetText(NS.MarketLabel(market) .. (pinned and "  (pinned)" or "") .. "  ▾")
   window.age:SetText(NS.PricesHeaderText(market))
+  refreshBanner(market)
 end
 
 -- The window header's line about the prices: whose scan they come from and when. Pure apart
 -- from the tables, for the harness.
---   "Last scan on this realm 2 h ago"   "Your scan 3 min ago"   "Prices: Oct 1 snapshot, ..."
+--   "Last scan on this realm 2 h ago"   "Your scan 3 min ago"   "Starting prices from Oct 1, 5 days old"
 function NS.PricesHeaderText(market)
   market = market or NS.Market()
   local own = NS.OwnScanInUse(market)
   if NS.TableIsSeed(market) and not own then
-    return "Prices: |cffffd23f" .. (NS.TableDate(market) or "release") .. " snapshot|r, sync for live"
+    return NS.SeedColour(NS.SeedAge(market)) .. NS.SeedLabel(market, true) .. UI.R
   end
   local age = NS.TableAge(market)
   if not age then return "Prices: " .. UI.DOWN .. "no price table" .. UI.R end
+  -- Sync has stopped bringing prices: the realm may well have been scanned since.
+  local t = NS.TableFor(market)
+  local stale = not own and t and not t.imported and NS.SyncStaleAge() or nil
+  if stale then return NS.SeedColour(stale) .. "No new prices from sync for " .. NS.DaysText(stale) .. UI.R end
+  -- A pasted table is as old as the paste, whatever the realm has seen since.
+  if not own and t and t.imported then return "Pasted prices, " .. UI.AgeColor(age) .. UI.AgeText(age) .. UI.R end
   return (own and "Your scan " or "Last scan on this realm ") .. UI.AgeColor(age) .. UI.AgoText(age) .. UI.R
 end
 
@@ -50,14 +77,26 @@ end
 function NS.PricesHelpLines(market)
   market = market or NS.Market()
   local age = NS.TableAge(market)
+  local notice = NS.PriceNotice(market)
+  local t = NS.TableFor(market)
   if NS.OwnScanInUse(market) then
-    return {
-      "Lowest prices, medians and listed counts come from your own scan. The 7 and 30 day figures and the sales pace come from ahledger.com.",
-      "Type /reload to share your scan. Sync sends it, and the price table built from it replaces your scan once it loads.",
-    }
+    -- Over the starting prices the rest is theirs, not the site's, and nothing shows sync at
+    -- work; nor does it while sync has stopped. The notice leads: the minimap drops the last line.
+    local seed = NS.TableIsSeed(market)
+    local unsure = seed or (NS.SyncStaleAge() ~= nil)
+    local out = {}
+    if notice then out[#out + 1] = notice end
+    out[#out + 1] = "Lowest prices, medians and listed counts come from your own scan. The 7 and 30 day figures and the sales pace "
+      .. (seed and ("are the " .. NS.SeedPhrase(market) .. " that ship with the addon.") or "come from ahledger.com.")
+    out[#out + 1] = unsure and "Type /reload to share your scan, if AHledger sync is running. /ahl status says whether sync reaches this game folder."
+      or "Type /reload to share your scan. Sync sends it, and the price table built from it replaces your scan once it loads."
+    return out
   end
   if NS.TableIsSeed(market) then return { NS.SeedNote(market) } end
-  local out = { "Prices come from every player's scans of this auction house. The time is when the newest one was taken." }
+  local out = {}
+  if notice then out[#out + 1] = notice end
+  if t and t.imported then out[#out + 1] = "These prices were pasted with /ahl import. Paste a fresh table from ahledger.com to renew them." end
+  out[#out + 1] = "Prices come from every player's scans of this auction house. The time is when the newest one was taken."
   if age and age >= 3600 then
     out[#out + 1] = "Scan at the auction house to refresh them: your tooltips use your scan straight away."
   end
@@ -320,6 +359,32 @@ local function ensureWindow()
   window.footer:SetWordWrap(false)
   window.footer:SetTextColor(0.6, 0.6, 0.62)
 
+  local banner = CreateFrame("Frame", nil, window, "BackdropTemplate")
+  banner:SetPoint("BOTTOMLEFT", window, "TOPLEFT", 0, 0)
+  banner:SetWidth(WIDTH)
+  banner:SetHeight(58)
+  banner:EnableMouse(true) -- a click on the notice does not fall through to the world
+  banner:SetBackdrop({
+    bgFile = "Interface/DialogFrame/UI-DialogBox-Background",
+    edgeFile = "Interface/DialogFrame/UI-DialogBox-Border",
+    tile = true, tileSize = 32, edgeSize = 24,
+    insets = { left = 8, right = 8, top = 8, bottom = 8 },
+  })
+  banner.text = banner:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  banner.text:SetPoint("TOPLEFT", 16, -11)
+  banner.text:SetWidth(WIDTH - 62) -- a set width, so the wrapped height can be measured
+  banner.text:SetJustifyH("LEFT")
+  banner.text:SetWordWrap(true)
+  local bannerClose = CreateFrame("Button", nil, banner, "UIPanelCloseButton")
+  bannerClose:SetPoint("TOPRIGHT", -4, -4)
+  bannerClose:SetScript("OnClick", function()
+    if banner.key then NS.CloseNotice(banner.key) end
+    banner:Hide()
+  end)
+  banner.close = bannerClose
+  banner:Hide()
+  window.banner = banner
+
   window:SetScript("OnShow", function() NS.RefreshWindow() end)
   window:SetScript("OnHide", function() UI.HideMenu() end)
   return window
@@ -378,7 +443,7 @@ local function statusLines(tt)
   if NS.TableIsSeed(market) and not NS.OwnScanInUse(market) then
     tt:AddLine(NS.SeedNote(market), 1, 0.82, 0.25, true)
   else
-    tt:AddLine(NS.MarketLabel(market) .. ": " .. NS.PricesHeaderText(market):gsub("^%u", string.lower), 1, 1, 1)
+    tt:AddLine(NS.MarketLabel(market) .. ": " .. NS.PricesHeaderText(market):gsub("^(|c%x%x%x%x%x%x%x%x)(%u)", function(c, l) return c .. l:lower() end):gsub("^%u", string.lower), 1, 1, 1)
     local help = NS.PricesHelpLines(market)
     for i = 1, #help - 1 do tt:AddLine(help[i], 0.7, 0.7, 0.72, true) end
   end
@@ -518,7 +583,7 @@ function NS.InitBroker()
       end,
       OnTooltipShow = function(tt) statusLines(tt) end,
     })
-    -- "scanned 2 h ago", "your scan 3 min ago", "Oct 1 snapshot".
+    -- "scanned 2 h ago", "your scan 3 min ago", "starting prices from Oct 1".
     function NS.RefreshBroker()
       if NS.Broker then NS.Broker.text = NS.PricesAgeText(NS.Market()) or "no prices" end
     end

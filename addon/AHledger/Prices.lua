@@ -397,23 +397,326 @@ function NS.TableIsSeed(market)
   return t ~= nil and t.seed == true
 end
 
--- "Oct 1" for the table in use, for the snapshot labels.
+-- "Oct 1" for the table in use, for the starting prices labels.
 function NS.TableDate(market)
   local t = NS.TableFor(market or NS.Market())
   if not t or not t.updated or t.updated == 0 then return nil end
   return date and date("%b %d", t.updated):gsub(" 0", " ") or tostring(t.updated)
 end
 
--- The one sentence that explains the seed and how to get past it.
-function NS.SeedNote(market)
-  return string.format("Prices for %s are the %s snapshot that ships with the addon. For prices every 30 minutes, install AHledger sync: ahledger.com/download", NS.MarketLabel(market or NS.Market()), NS.TableDate(market) or "release")
+-- ---------------------------------------------------------------------------------------------
+-- Starting prices (0.16.2). The tables that ship with a release were called "the Nov 28
+-- snapshot", which a player read as the normal date of the data and waited on for days while
+-- AHledger sync wrote somewhere the game did not read. They are named for what they are, with
+-- their age once that is a day or more, and a notice says what to do. The addon cannot tell a
+-- player without sync from one whose sync writes to another folder, so the notice speaks to
+-- both; it can tell when the file sync writes held data at this login, and how new that was.
+-- ---------------------------------------------------------------------------------------------
+
+NS.SEED_OLD = 86400 -- seconds; from here prices say they are old
+local AGE_RED = 3 * 86400
+local NOTICE_REST = 7 * 86400 -- the full login notice, and a closed window notice, come back after this
+
+local function days(age)
+  local d = math.floor(age / 86400)
+  return d == 1 and "1 day" or string.format("%d days", d)
+end
+NS.DaysText = days
+
+-- For a sentence: "starting prices from Nov 28", and " (5 days old)" from a day on. Pure.
+-- `dateText` may be nil.
+function NS.StartingText(dateText, age, capital)
+  local s = (capital and "Starting prices" or "starting prices") .. (dateText and (" from " .. dateText) or "")
+  if age and age >= NS.SEED_OLD then s = s .. " (" .. days(age) .. " old)" end
+  return s
 end
 
--- " in the Oct 1 snapshot" while the market runs on the shipped snapshot, else "". Appended to
+-- For a label, where room is short: "starting prices from Nov 28" under a day, then the age
+-- in place of the date: "starting prices, 5 days old". Pure.
+function NS.StartingShort(dateText, age, capital)
+  local s = capital and "Starting prices" or "starting prices"
+  if age and age >= NS.SEED_OLD then return s .. ", " .. days(age) .. " old" end
+  return s .. (dateText and (" from " .. dateText) or "")
+end
+
+-- Seconds since the newest scan in the starting prices, or nil when the market is not on them
+-- (or they carry no date).
+function NS.SeedAge(market)
+  local t = NS.TableFor(market or NS.Market())
+  if not t or not t.seed or not t.updated or t.updated == 0 then return nil end
+  return math.max(0, NS.Now() - t.updated)
+end
+
+-- The starting prices of a market as a label: the tooltip, the window header, the broker.
+function NS.SeedLabel(market, capital)
+  return NS.StartingShort(NS.TableDate(market), NS.SeedAge(market), capital)
+end
+
+-- The same inside a sentence, with both the date and the age.
+function NS.SeedPhrase(market)
+  return NS.StartingText(NS.TableDate(market), NS.SeedAge(market))
+end
+
+-- The colour for the age of prices on a tooltip, where most are fine and need no colour: grey
+-- under a day, amber under three, red from there. Pure.
+function NS.PriceAgeColour(seconds)
+  if not seconds or seconds < NS.SEED_OLD then return "|cff9d9d9d" end
+  return seconds < AGE_RED and "|cffffd23f" or "|cffff4d4d"
+end
+
+-- The colour where old prices are named as a warning: amber, red from three days. Pure.
+function NS.SeedColour(seconds)
+  return seconds and seconds >= AGE_RED and "|cffff4d4d" or "|cffffd23f"
+end
+
+-- True while the file AHledger sync writes held anything at this login. Everything in
+-- AHledgerData comes from sync; the file that ships with the addon is empty.
+function NS.SyncFile()
+  return type(AHledgerData) == "table" and next(AHledgerData) ~= nil
+end
+
+-- The game reads sync's file at login and on /reload only, so what the file says about sync
+-- is true of that moment. Kept so a session left open for a day does not read as sync stopping.
+local fileReadAt = nil
+
+-- An addon update replaces sync's file with the empty one, so a sighting is kept in the saved
+-- settings. Called at login.
+function NS.NoteSync()
+  fileReadAt = NS.Now()
+  if NS.SyncFile() then NS.Db().syncSeen = fileReadAt end
+end
+
+-- "now" while sync's file held something at this login, "before" when it has only been seen
+-- at an earlier one, nil when never. The sighting is kept from 0.16.2 on; the leaderboard
+-- invitation (optInNudge) is older proof, set only from numbers sync wrote.
+function NS.SyncSeen()
+  if NS.SyncFile() then return "now" end
+  local db = NS.Db()
+  return (db.syncSeen or db.optInNudge) and "before" or nil
+end
+
+-- True when sync's file is empty now but held data within the last two weeks: an addon update
+-- emptied it, and sync is very likely still in use. Older than that says little.
+local SYNC_RECENT = 14 * 86400
+function NS.SyncRecent()
+  if NS.SyncFile() then return false end
+  local at = tonumber(NS.Db().syncSeen)
+  return at ~= nil and (NS.Now() - at) < SYNC_RECENT
+end
+
+-- When sync last brought anything, as near as the file tells: the newest of the scan times in
+-- its price tables and of the server times it stamps on what else it writes. The stamps keep a
+-- day when the site took in no scans from reading as a sync that stopped. Second return: true
+-- when the file holds a price table at all.
+local STAMPED = { "contribution", "watch", "lists", "servers" }
+function NS.SyncNewest()
+  if type(AHledgerData) ~= "table" then return nil, false end
+  local newest, tables = nil, false
+  local function take(v)
+    v = tonumber(v)
+    if v and v > 0 and (not newest or v > newest) then newest = v end
+  end
+  for k, v in pairs(AHledgerData) do
+    if type(k) == "string" and k:find("/", 1, true) and type(v) == "table" and v.text then
+      tables = true
+      take(v.updated)
+    end
+  end
+  for _, k in ipairs(STAMPED) do
+    local v = AHledgerData[k]
+    if type(v) == "table" then take(v.at) end
+  end
+  return newest, tables
+end
+
+-- Seconds since sync last brought prices, when the file was already a day or more behind as
+-- the game read it: sync is not running, or writes somewhere else now. nil while it is
+-- working, when the file holds no price table, and on a client that is not Forever.
+function NS.SyncStaleAge()
+  if NS.IsForeverClient and not NS.IsForeverClient() then return nil end
+  local newest, tables = NS.SyncNewest()
+  if not newest or not tables then return nil end
+  local now = NS.Now()
+  if (fileReadAt or now) - newest < NS.SEED_OLD then return nil end
+  return math.max(0, now - newest)
+end
+
+-- The way out when sync says it wrote and the game shows nothing new: the complaint this
+-- release answers. Sync shows the file it writes under its Price tables heading.
+local WRONG_FOLDER = 'If the prices still do not change, sync is probably writing to another game folder: it shows the file under Price tables. Press "Detect" (or "Browse" to the AHledger.lua of the game you play), then "Save and start", then type /reload.'
+
+-- What the starting prices are and how to get past them. `own` when the player's own scan is
+-- in use over them, so the sentence does not deny it. `full` for the whole advice whatever
+-- their age, which /ahl status prints.
+function NS.SeedNote(market, own, full)
+  market = market or NS.Market()
+  local age = NS.SeedAge(market)
+  local lead = string.format(own and "Apart from your own scan, prices for %s are the %s" or "Prices for %s are the %s",
+    NS.MarketLabel(market), NS.SeedPhrase(market))
+  -- These are Forever's markets; another client gets no advice about a sync set up for its own game.
+  if NS.IsForeverClient and not NS.IsForeverClient() then return lead .. " that ship with the addon." end
+  if NS.SyncFile() then
+    return lead .. '. AHledger sync has written to this game folder, but it brought no newer prices for this auction house. In sync, check that Game is set to "World of Warcraft: Forever", press "Update price tables now" and look for an error, then type /reload.'
+  end
+  if NS.SyncRecent() then
+    return lead .. '. An addon update emptied the prices AHledger sync wrote. Open sync, press "Update price tables now", then type /reload. ' .. WRONG_FOLDER
+  end
+  if full or (age and age >= NS.SEED_OLD) then
+    -- A scan prices only the house the player is at, so a pinned market is not offered one.
+    local scan = ""
+    if market == NS.ClientMarket() then scan = own and ", or scan the auction house again" or ", or scan the auction house yourself" end
+    return lead .. " that ship with the addon. No AHledger sync yet? Get it at ahledger.com/download" .. scan
+      .. '. Running sync? Press "Update price tables now" in sync, then type /reload. ' .. WRONG_FOLDER
+  end
+  return lead .. ' that ship with the addon. For live prices, install AHledger sync: ahledger.com/download. Already running sync? Press "Update price tables now" in sync, then type /reload. Still on starting prices after that? Type /ahl status.'
+end
+
+-- What to say when sync's prices have stopped arriving, or nil while they arrive.
+function NS.StaleNote()
+  local age = NS.SyncStaleAge()
+  if not age then return nil end
+  return string.format('AHledger sync has brought no new prices to this game folder for %s. Sync only brings prices while it is open. Open sync, press "Update price tables now", then type /reload. ', days(age)) .. WRONG_FOLDER
+end
+
+-- The notice for a market whose prices need the player to do something, with its colour and a
+-- key that changes when the notice does, or nil. `ownAge` is the age of the player's own scan
+-- when it is (or is about to be) in use.
+--   Never on another client than Forever, whose markets these are.
+--   Never while a scan of the player's own under a day old is in use: those are live prices.
+--   Starting prices: once they are a day old, or at any age when sync should have replaced
+--   them (its file held data at this login, or did within the last two weeks).
+--   A table sync wrote: when nothing sync wrote was under a day old at login.
+function NS.PriceNoticeFor(market, ownAge)
+  market = market or NS.Market()
+  if NS.IsForeverClient and not NS.IsForeverClient() then return nil end
+  local t = NS.TableFor(market)
+  if not t then return nil end
+  if ownAge and ownAge < NS.SEED_OLD then return nil end
+  if t.seed then
+    local age = NS.SeedAge(market)
+    if not NS.SyncFile() and not NS.SyncRecent() and not (age and age >= NS.SEED_OLD) then return nil end
+    return NS.SeedNote(market, ownAge ~= nil), NS.SeedColour(age), "seed:" .. tostring(t.updated or 0)
+  end
+  if t.imported then return nil end
+  local stale = NS.SyncStaleAge()
+  if not stale then return nil end
+  -- Keyed by what sync last brought, so a second stop is a new notice.
+  return NS.StaleNote(), NS.SeedColour(stale), "stale:" .. tostring((NS.SyncNewest()))
+end
+
+-- The notice above the AHledger window, on the hover texts and in /ahl status.
+function NS.PriceNotice(market)
+  market = market or NS.Market()
+  local ownAge = NS.OwnScanInUse and NS.OwnScanInUse(market) and NS.TableAge(market) or nil
+  return NS.PriceNoticeFor(market, ownAge)
+end
+
+-- The window notice's close button puts it away for a week, or until the notice changes (a new
+-- release's starting prices, or sync stopping again). The header and /ahl status still say it.
+function NS.NoticeClosed(key)
+  local c = NS.Db().noticeClosed
+  return type(c) == "table" and c.key == key and (NS.Now() - (tonumber(c.at) or 0)) < NOTICE_REST
+end
+
+function NS.CloseNotice(key)
+  NS.Db().noticeClosed = { key = key, at = NS.Now() }
+end
+
+-- True the first time `key` is said at login and once a week after; it is noted as said, in
+-- `slot` of the saved settings. The notice and the hint keep a slot each, so a player who gets
+-- one on some logins and the other on others still hears each once a week.
+local function sayNow(key, slot)
+  local db = NS.Db()
+  local said = db[slot]
+  local now = NS.Now()
+  if type(said) == "table" and said.key == key and (now - (tonumber(said.at) or 0)) < NOTICE_REST then return false end
+  db[slot] = { key = key, at = now }
+  return true
+end
+
+-- The login line about the prices, or nil without a table. `mine` is the player's newest scan
+-- of the house they are at, which the prices take up a moment after login. A notice is printed
+-- in full when it is new and once a week after; other logins get the short line and where the
+-- rest is.
+function NS.LoginPrices(market, mine)
+  market = market or NS.Market()
+  local t = NS.TableFor(market)
+  if not t then return nil end
+  local now = NS.Now()
+  local own = mine and mine.ts and market == NS.ClientMarket() and (t.seed or (t.updated or 0) < mine.ts)
+  local ownAge = own and math.max(0, now - mine.ts) or nil
+  local short
+  if own then
+    short = "your scan " .. NS.UI.AgoText(ownAge)
+    if t.seed then short = short .. " (7 and 30 day figures: " .. NS.SeedLabel(market) .. ")" end
+  elseif t.seed then
+    short = NS.SeedLabel(market)
+  else
+    short = NS.PricesAgeText(market) or "no date"
+  end
+  local line = string.format("Prices for %s: %s.", NS.MarketLabel(market), short)
+  if NS.IsForeverClient and not NS.IsForeverClient() then return line end
+  local notice, _, key = NS.PriceNoticeFor(market, ownAge)
+  -- New starting prices with nothing to fix yet: the one line that says what they are.
+  if t.seed and not own and not notice then return NS.SeedNote(market) end
+  if notice then
+    if sayNow(key, "noticeSaid") then return notice end
+    return line .. " /ahl status says what to do."
+  end
+  -- A scan of their own over starting prices: nothing is wrong, but a sync user should look.
+  if own and t.seed and sayNow("hint:" .. tostring(t.updated or 0), "hintSaid") then
+    return line .. " Running AHledger sync? /ahl status says whether it reaches this game folder."
+  end
+  return line
+end
+
+-- Where the prices in use come from, for /ahl status and for support: the table, what is
+-- known of AHledger sync in this game folder, and what to do. On starting prices the advice
+-- is always there, in full, whatever the notice rules hide elsewhere.
+function NS.PriceSourceLines(market)
+  market = market or NS.Market()
+  local t = NS.TableFor(market)
+  local out = {}
+  local function items(n) return string.format("%s item%s", NS.UI.Comma(n), n == 1 and "" or "s") end
+  if not t then
+    out[1] = "prices in use: none for this market yet. Run AHledger sync, or paste a table with /ahl import"
+  elseif t.seed then
+    out[1] = string.format("prices in use: %s, shipped with the addon, %s", NS.SeedPhrase(market), items(t.count or 0))
+  else
+    out[1] = string.format("prices in use: a table %s, %s, newest scan in it %s",
+      t.imported and "pasted with /ahl import" or "AHledger sync wrote", items(t.count or 0),
+      NS.UI.AgoText(math.max(0, NS.Now() - (t.updated or NS.Now()))))
+  end
+  local db = NS.Db()
+  if NS.SyncFile() then
+    local newest, tables = NS.SyncNewest()
+    local stale = NS.SyncStaleAge()
+    out[2] = "sync: its file in this game folder held data at this login"
+      .. (not tables and ", but no price tables" or newest and (", the newest of it from " .. NS.UI.AgoText(math.max(0, NS.Now() - newest))) or "")
+      .. (stale and string.format(" (no new prices for %s)", days(stale)) or "")
+  elseif db.syncSeen or db.optInNudge then
+    local at = tonumber(db.syncSeen)
+    out[2] = "sync: wrote to this game folder before"
+      .. (at and date and (" (last seen " .. date("%b %d", at):gsub(" 0", " ") .. ")") or "")
+      .. ", but its file was empty at this login (an addon update empties it until sync writes again)"
+  else
+    out[2] = "sync: no sign of it in this game folder at this login (an addon update empties its file until sync writes again; the addon keeps track from 0.16.2 on)"
+  end
+  local notice = NS.PriceNotice(market)
+  if not notice and t and t.seed and not (NS.IsForeverClient and not NS.IsForeverClient()) then
+    notice = NS.SeedNote(market, NS.OwnScanInUse and NS.OwnScanInUse(market), true)
+  end
+  -- Likewise a sync that stopped, which the notice leaves out while a fresh scan is in use.
+  if not notice and t and not t.seed and not t.imported then notice = NS.StaleNote() end
+  if notice then out[3] = notice end
+  return out
+end
+
+-- " in the starting prices from Oct 1" while the market runs on them, else "". Appended to
 -- every sentence that compares against the median, so a deal found against old prices says so.
 function NS.SnapshotSuffix(market)
   if not NS.TableIsSeed(market) then return "" end
-  return string.format(" in the %s snapshot", NS.TableDate(market) or "release")
+  return " in the " .. NS.StartingText(NS.TableDate(market))
 end
 
 -- Watchlist alerts wait for live prices: a threshold met only against an old snapshot would
@@ -432,14 +735,14 @@ function NS.TableAge(market)
   return math.max(0, NS.Now() - ts)
 end
 
--- "scanned 2 h ago", "your scan 4 min ago" or the snapshot's date: what the prices' age means,
+-- "scanned 2 h ago", "your scan 4 min ago" or "starting prices from Oct 1": what the prices' age means,
 -- in the words every surface uses. nil without prices. Pure apart from the tables.
 function NS.PricesAgeText(market)
   market = market or NS.Market()
   local ts, own = NS.PricesSeen(market)
   if not ts then return nil end
   if own then return "your scan " .. NS.UI.AgoText(math.max(0, NS.Now() - ts)) end
-  if NS.TableIsSeed(market) then return (NS.TableDate(market) or "release") .. " snapshot" end
+  if NS.TableIsSeed(market) then return NS.SeedLabel(market) end
   return "scanned " .. NS.UI.AgoText(math.max(0, NS.Now() - ts))
 end
 
@@ -484,7 +787,7 @@ end
 -- What the tooltip and the posting panel say in place of a pace on such a house.
 NS.PACE_MISSING = "AH sales: no speed yet, not enough close scans here"
 -- On the snapshot that ships with the addon the snapshot is the reason, whatever the house has now.
-NS.PACE_MISSING_SEED = "AH sales: no speed in the shipped snapshot"
+NS.PACE_MISSING_SEED = "AH sales: no speed in the starting prices"
 NS.PACE_MISSING_SHORT = "no sales speed yet"
 
 -- The full line for a house without estimates, by the table in use.
@@ -557,7 +860,7 @@ function NS.PaceHelp(market)
     out[#out + 1] = string.format("%s has no sales speeds yet. They are worked out from full scans taken 20 to 60 minutes apart, and most scans here come further apart than that. To help: with AHledger sync running, scan the auction house, then scan again 20 to 60 minutes later. Once the house has about 6 hours of such scans in a week, the speeds show after a /reload.", NS.MarketLabel and NS.MarketLabel(market) or market)
     local t = NS.TableFor(market)
     if t and t.seed then
-      out[#out + 1] = "These prices are the snapshot that ships with the addon, which cannot gain speeds by itself. Install AHledger sync for live tables: ahledger.com/download"
+      out[#out + 1] = "These are the starting prices that ship with the addon, which cannot gain speeds by themselves. AHledger sync brings live prices: ahledger.com/download"
     elseif t and t.imported then
       out[#out + 1] = "These prices are a pasted table, which cannot gain speeds by itself. Paste a fresh one from ahledger.com, or use AHledger sync, to get any speeds the site has now."
     end

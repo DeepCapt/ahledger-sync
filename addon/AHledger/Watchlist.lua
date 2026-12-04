@@ -206,7 +206,7 @@ local function refresh()
   local scannerOnly = NS.IsScannerOnly and NS.IsScannerOnly()
   local pausedLine = "Alerts are paused while scanner only is on. /ahl scanner off turns them back on."
   if scannerOnly and #lines > 0 then table.insert(lines, 1, UI.ACCENT .. pausedLine .. UI.R) end
-  local empty = scannerOnly and pausedLine or NS.AlertsPaused() and string.format("Alerts are paused while prices come from the %s snapshot that ships with the addon. They resume with live prices from AHledger sync (ahledger.com/download).", NS.TableDate() or "release")
+  local empty = scannerOnly and pausedLine or NS.AlertsPaused() and ("Alerts are paused while prices are the starting prices that ship with the addon." .. (NS.IsForeverClient() and (" They resume with live prices from AHledger sync (ahledger.com/download)" .. (NS.Market() == NS.ClientMarket() and " or your own scan" or "") .. ".") or ""))
     or "No alerts yet. Set a threshold on a watched item and they appear here and in chat."
   tab.logText:SetText(#lines > 0 and table.concat(lines, "\n") or (UI.GREY .. empty .. UI.R))
 end
