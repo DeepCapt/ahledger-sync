@@ -17,7 +17,7 @@
 ]]
 
 local ADDON_NAME, NS = ...
-NS.VERSION = "0.16.2"
+NS.VERSION = "0.16.3"
 
 local MAX_SCANS_PER_MARKET = 3 -- newest scans kept per realm+faction (about 1 MB each at 50k listings)
 local MAX_SCANS_TOTAL = 12 -- hard ceiling on the SavedVariables file across every realm and faction
@@ -189,7 +189,7 @@ local DEFAULTS = {
   tooltip = true,
   tooltipShift = false,
   tooltipMin = true,
-  tooltipLeadLowest = false,
+  tooltipLeadLowest = true, -- on from 0.16.3; NS.Db turns it on once in older saved files
   tooltipChange = true,
   tooltipQuantity = true,
   tooltipVendor = true,
@@ -267,6 +267,35 @@ local DEFAULTS = {
 -- Settings written while something is dragged: not worth a "last change" note each frame.
 local SILENT = { minimapAngle = true, barX = true, barY = true }
 
+-- 0.16.3: the lowest buyout leads the tooltip. Up to 0.16.2 the switch was off unless a player
+-- turned it on, and every saved file carries that "off" whether or not anyone chose it. So it
+-- is turned on once per saved file, said once at login (NS.LeadLowestLine), and from then on the
+-- switch is the player's: turning it off again sticks. Returns true when it changed the switch.
+function NS.LeadLowestMove(db)
+  if type(db) ~= "table" or type(db.settings) ~= "table" or db.leadLowestMoved == true then return false end
+  db.leadLowestMoved = true
+  if db.settings.tooltipLeadLowest ~= false then return false end
+  -- A player who took the lowest buyout off the tooltip (it is on by default) chose not to see
+  -- it; leading with it would undo that.
+  if db.settings.tooltipMin == false then return false end
+  db.settings.tooltipLeadLowest = true
+  db.leadLowestNote = true
+  return true
+end
+
+-- The one line that says so, the first login after the switch was turned on. Where no tooltip
+-- price shows (scanner only, or tooltips off) it waits for a login where one does.
+function NS.LeadLowestLine(db)
+  if type(db) ~= "table" or db.leadLowestNote ~= true then return nil end
+  local s = type(db.settings) == "table" and db.settings or {}
+  -- Turned off again before it was ever said: nothing to say.
+  if s.tooltipLeadLowest ~= true then db.leadLowestNote = nil return nil end
+  -- Kept for the login after tooltip prices are back.
+  if s.scannerOnly == true or s.tooltip == false then return nil end
+  db.leadLowestNote = nil
+  return "item tooltips now lead with the lowest buyout, the price you would pay, then the median. To put the median first again: /ahl options, then turn off \"Tooltip: lead with the lowest buyout\"."
+end
+
 function NS.Db()
   if type(AHledgerDB) ~= "table" then
     AHledgerDB = {}
@@ -280,6 +309,7 @@ function NS.Db()
   for k, v in pairs(DEFAULTS) do
     if AHledgerDB.settings[k] == nil then AHledgerDB.settings[k] = v end
   end
+  NS.LeadLowestMove(AHledgerDB)
   if type(AHledgerDB.scans) ~= "table" then AHledgerDB.scans = {} end
   if type(AHledgerDB.watch) ~= "table" then AHledgerDB.watch = {} end
   if type(AHledgerDB.tables) ~= "table" then AHledgerDB.tables = {} end
@@ -1888,6 +1918,8 @@ AHledger:SetScript("OnEvent", function(_, event, arg1)
       local line = NS.ScannerOnlyLoginLine()
       if line then print_(line) end
     end
+    local leadLine = NS.LeadLowestLine(ensureDb())
+    if leadLine then print_(leadLine) end
     -- Build 71037 names no realm: when neither this character's saved records nor the player
     -- say which auction house this is, say so rather than show Normal prices as fact.
     -- The realm table sync brought down: saved scans are put right by it before anything reads

@@ -93,6 +93,9 @@ local function encode()
     else v = clean(v) end
     out[#out + 1] = clean(k) .. "=" .. v
   end
+  -- The mirror was written after the 0.16.3 move of the lowest-buyout switch (NS.LeadLowestMove),
+  -- so a restore keeps the switch as it finds it. One written before carries the old "off".
+  if db.leadLowestMoved == true then out[#out + 1] = "leadMoved=1" end
   local function num(v) return v and tostring(math.floor(v)) or "" end
   if db.lastScanAt then
     out[#out + 1] = "ls=" .. table.concat({ num(db.lastScanAt), num(db.lastScanCount or 0), clean(db.lastScanRealm or ""), clean(db.lastScanFaction or "") }, ":")
@@ -207,6 +210,12 @@ function NS.PersistRestore()
       db.settings[k] = tonumber(v)
       applied = applied + 1
     end
+  end
+  -- A mirror from before 0.16.3 brings back the old default for the lowest-buyout switch; the
+  -- move is owed to it once, as it is to a saved file of that age.
+  if settings.leadMoved ~= "1" and NS.LeadLowestMove then
+    db.leadLowestMoved = nil
+    NS.LeadLowestMove(db)
   end
   for id, w in pairs(watch) do
     db.watch[id] = { below = w.below, above = w.above, pctBelow = w.pctBelow, qtyBelow = w.qtyBelow, appears = w.appears, appearsMax = w.appearsMax }
